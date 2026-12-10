@@ -12,6 +12,8 @@ mesh, or having to go through all the folders in FModel again, was too time-cons
 This tool lets you find all the `.uemodel` files in a specific folder and preview them. It loads
 the textures for each mesh using the material JSON that is usually extracted alongside it.
 
+Download the latest version on the releases section or build the app.
+
 ## Build
 
 ```powershell
