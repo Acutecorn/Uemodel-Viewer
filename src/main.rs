@@ -1,0 +1,358 @@
+// No console window next to the app in Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod assets;
+mod uemodel;
+mod viewport;
+
+use assets::Material;
+use eframe::{egui, egui_glow};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use viewport::{Camera, DrawSection, Options, Renderer, Shading};
+
+/// Per-material choices, shared by every LOD that uses the material.
+struct Slot {
+    name: String,
+    material: Option<Material>,
+    visible: bool,
+    alpha_cutout: bool,
+    color_map: Option<PathBuf>,
+    normal_map: Option<PathBuf>,
+}
+
+struct Asset {
+    path: PathBuf,
+    model: Arc<uemodel::Model>,
+    slots: Vec<Slot>,
+}
+
+impl Asset {
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        let model = uemodel::parse(&std::fs::read(path)?)?;
+        let mut names: Vec<&str> = Vec::new();
+        for section in model.lods.iter().flat_map(|l| &l.sections) {
+            if !names.contains(&section.material.as_str()) {
+                names.push(&section.material);
+            }
+        }
+        let mut found = assets::find_materials(path, &names);
+        let slots = names
+            .iter()
+            .map(|&name| {
+                let material = found.remove(&name.to_lowercase());
+                let (color_map, normal_map) = material.as_ref().map(|m| assets::guess_maps(&m.textures)).unwrap_or_default();
+                Slot { name: name.to_owned(), material, visible: true, alpha_cutout: false, color_map, normal_map }
+            })
+            .collect();
+        Ok(Self { path: path.to_owned(), model: Arc::new(model), slots })
+    }
+
+    fn slot_index(&self, material: &str) -> usize {
+        self.slots.iter().position(|s| s.name == material).unwrap_or(0)
+    }
+}
+
+/// Distinct colours for untextured sections.
+fn palette(i: usize) -> [f32; 3] {
+    const COLORS: [[f32; 3]; 6] = [
+        [0.72, 0.72, 0.74],
+        [0.50, 0.66, 0.82],
+        [0.84, 0.62, 0.45],
+        [0.56, 0.76, 0.56],
+        [0.76, 0.58, 0.78],
+        [0.84, 0.78, 0.48],
+    ];
+    COLORS[i % COLORS.len()]
+}
+
+struct App {
+    renderer: Arc<Mutex<Renderer>>,
+    asset: Option<Asset>,
+    lod: usize,
+    selected: usize,
+    camera: Camera,
+    options: Options,
+    error: Option<String>,
+    mesh_dirty: bool,
+    textures_dirty: bool,
+    fit_requested: bool,
+}
+
+impl App {
+    fn open(&mut self, path: &Path) {
+        match Asset::load(path) {
+            Ok(asset) => {
+                self.asset = Some(asset);
+                self.lod = 0;
+                self.selected = 0;
+                self.error = None;
+                self.mesh_dirty = true;
+                self.textures_dirty = true;
+                self.fit_requested = true;
+            }
+            // Keep showing the previous model.
+            Err(e) => self.error = Some(format!("Could not open {}: {e:#}", path.display())),
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("UE Model", &["uemodel"]).pick_file() {
+            self.open(&p);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Open .uemodel").clicked() {
+                self.open_dialog();
+            }
+            ui.separator();
+            egui::ComboBox::from_id_salt("shading")
+                .selected_text(self.options.shading.label())
+                .show_ui(ui, |ui| {
+                    for shading in Shading::ALL {
+                        ui.selectable_value(&mut self.options.shading, shading, shading.label());
+                    }
+                });
+            let o = &mut self.options;
+            ui.checkbox(&mut o.wireframe, "Wireframe");
+            ui.checkbox(&mut o.normal_maps, "Normal maps");
+            ui.checkbox(&mut o.cull_backfaces, "Cull backfaces");
+            ui.checkbox(&mut o.grid, "Grid");
+            ui.checkbox(&mut o.skeleton, "Skeleton");
+            if ui.button("Reset view (F)").clicked() {
+                self.fit_requested = true;
+            }
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(asset) = &mut self.asset else {
+            ui.label("Open a .uemodel file, or drop one on this window.");
+            return;
+        };
+        let model = asset.model.clone();
+        ui.heading(&model.name);
+        ui.small(asset.path.display().to_string());
+        ui.separator();
+
+        if model.lods.len() > 1 {
+            egui::ComboBox::from_label("Level of detail")
+                .selected_text(&model.lods[self.lod].name)
+                .show_ui(ui, |ui| {
+                    for (i, lod) in model.lods.iter().enumerate() {
+                        if ui.selectable_value(&mut self.lod, i, &lod.name).changed() {
+                            self.mesh_dirty = true;
+                        }
+                    }
+                });
+        }
+        let lod = &model.lods[self.lod];
+        ui.label(format!("{} vertices, {} triangles", lod.positions.len(), lod.indices.len() / 3));
+        ui.label(format!("{} bones, {} UV channels, UEFormat v{}", model.bones.len(), lod.uvs.len(), model.version));
+        ui.separator();
+
+        ui.heading("Materials");
+        for section in &lod.sections {
+            let i = asset.slot_index(&section.material);
+            ui.horizontal(|ui| {
+                let slot = &mut asset.slots[i];
+                ui.checkbox(&mut slot.visible, "").on_hover_text("Show or hide");
+                let [r, g, b] = palette(i).map(|c| (c * 255.0) as u8);
+                ui.colored_label(egui::Color32::from_rgb(r, g, b), "■");
+                if ui.selectable_label(self.selected == i, &slot.name).clicked() {
+                    self.selected = i;
+                }
+            });
+        }
+
+        let Some(slot) = asset.slots.get_mut(self.selected) else { return };
+        ui.separator();
+        ui.strong(&slot.name);
+        match &slot.material {
+            Some(m) => ui.small(m.json.display().to_string()),
+            None => ui.small("No matching material JSON found. You can still pick textures by hand."),
+        };
+        texture_picker(ui, "Color", &mut slot.color_map, slot.material.as_ref());
+        texture_picker(ui, "Normal", &mut slot.normal_map, slot.material.as_ref());
+        ui.checkbox(&mut slot.alpha_cutout, "Alpha cutout").on_hover_text("Hide pixels where the color texture is transparent");
+
+        if let Some(material) = &slot.material {
+            egui::CollapsingHeader::new(format!("Texture parameters ({})", material.textures.len())).show(ui, |ui| {
+                for t in &material.textures {
+                    let status = if t.path.is_some() { "" } else { " (file missing)" };
+                    let response = ui.label(format!("{}: {}{status}", t.parameter, t.name));
+                    if let Some(p) = &t.path {
+                        response.on_hover_text(p.display().to_string());
+                    }
+                }
+            });
+        }
+    }
+
+    fn view(&mut self, ui: &mut egui::Ui) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let Some(asset) = &self.asset else {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Drop a .uemodel here", egui::FontId::proportional(20.0), ui.visuals().weak_text_color());
+            return;
+        };
+        let lod = &asset.model.lods[self.lod];
+        let aspect = rect.width() / rect.height().max(1.0);
+
+        if self.fit_requested || response.double_clicked() || ui.input(|i| i.key_pressed(egui::Key::F)) {
+            self.camera = Camera::fit(lod, aspect);
+            self.fit_requested = false;
+        }
+        let delta = response.drag_delta();
+        let shift = ui.input(|i| i.modifiers.shift);
+        if response.dragged_by(egui::PointerButton::Primary) && !shift {
+            self.camera.orbit(delta.x, delta.y);
+        } else if response.dragged() {
+            self.camera.pan(delta.x, delta.y, rect.height());
+        }
+        if response.hovered() {
+            let (scroll, pinch) = ui.input(|i| (i.raw_scroll_delta.y, i.zoom_delta()));
+            self.camera.zoom(scroll + pinch.ln() * 700.0);
+        }
+
+        let sections: Vec<DrawSection> = lod
+            .sections
+            .iter()
+            .filter_map(|section| {
+                let i = asset.slot_index(&section.material);
+                let slot = &asset.slots[i];
+                slot.visible.then(|| DrawSection {
+                    first_index: section.first_index,
+                    index_count: section.index_count,
+                    tint: palette(i),
+                    color_map: slot.color_map.clone(),
+                    normal_map: slot.normal_map.clone(),
+                    alpha_cutout: slot.alpha_cutout,
+                })
+            })
+            .collect();
+
+        // GL calls have to happen inside the paint callback.
+        let renderer = self.renderer.clone();
+        let model = asset.model.clone();
+        let lod_index = self.lod;
+        let upload_mesh = std::mem::take(&mut self.mesh_dirty);
+        let drop_textures = std::mem::take(&mut self.textures_dirty);
+        let options = self.options;
+        let camera = self.camera;
+        let callback = egui_glow::CallbackFn::new(move |_, painter| {
+            let gl = painter.gl();
+            let Ok(mut renderer) = renderer.lock() else { return };
+            if drop_textures {
+                renderer.clear_textures(gl);
+            }
+            if upload_mesh {
+                renderer.set_mesh(gl, &model, lod_index);
+            }
+            renderer.paint(gl, &camera, aspect, options, &sections);
+        });
+        ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(callback) });
+
+        ui.painter().text(
+            rect.left_bottom() + egui::vec2(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            "Drag: rotate   Right drag / Shift drag: pan   Wheel: zoom   Double click: reset",
+            egui::FontId::proportional(12.0),
+            egui::Color32::from_gray(140),
+        );
+    }
+}
+
+fn texture_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<PathBuf>, material: Option<&Material>) {
+    let file_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label(label);
+        egui::ComboBox::from_id_salt(label)
+            .width(190.0)
+            .selected_text(current.as_deref().map(file_name).unwrap_or_else(|| "None".into()))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(current, None, "None");
+                for t in material.into_iter().flat_map(|m| &m.textures) {
+                    if let Some(p) = &t.path {
+                        ui.selectable_value(current, Some(p.clone()), format!("{} ({})", file_name(p), t.parameter));
+                    }
+                }
+            });
+        if ui.button("…").on_hover_text("Choose an image file").clicked() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Image", &assets::IMAGE_EXTENSIONS).pick_file() {
+                *current = Some(p);
+            }
+        }
+    });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
+            self.open(&path);
+        }
+        egui::TopBottomPanel::top("top").show(ctx, |ui| self.toolbar(ui));
+
+        let mut errors: Vec<String> = self.error.clone().into_iter().collect();
+        if let Ok(renderer) = self.renderer.lock() {
+            errors.extend(renderer.errors.iter().cloned());
+        }
+        if !errors.is_empty() {
+            egui::TopBottomPanel::bottom("errors").show(ctx, |ui| {
+                for e in &errors {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+            });
+        }
+
+        egui::SidePanel::left("side")
+            .resizable(true)
+            .default_width(300.0)
+            .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui)));
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| self.view(ui));
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(gl), Ok(mut renderer)) = (gl, self.renderer.lock()) {
+            renderer.destroy(gl);
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1200.0, 800.0])
+            // Window title bar and taskbar. The .exe icon is set in build.rs.
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG")),
+        depth_buffer: 24,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "UEModel Previewer",
+        options,
+        Box::new(|cc| {
+            let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
+            let mut app = App {
+                renderer: Arc::new(Mutex::new(Renderer::new(gl)?)),
+                asset: None,
+                lod: 0,
+                selected: 0,
+                camera: Camera::default(),
+                options: Options::default(),
+                error: None,
+                mesh_dirty: false,
+                textures_dirty: false,
+                fit_requested: false,
+            };
+            // `uemodel-viewer model.uemodel`, also used by "Open with".
+            if let Some(path) = std::env::args_os().nth(1) {
+                app.open(Path::new(&path));
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
