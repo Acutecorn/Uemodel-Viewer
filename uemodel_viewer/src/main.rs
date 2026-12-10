@@ -2,11 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod finder;
 mod uemodel;
 mod viewport;
 
 use assets::Material;
 use eframe::{egui, egui_glow};
+use finder::Finder;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -68,7 +70,15 @@ fn palette(i: usize) -> [f32; 3] {
     COLORS[i % COLORS.len()]
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Files,
+    Viewer,
+}
+
 struct App {
+    tab: Tab,
+    finder: Finder,
     renderer: Arc<Mutex<Renderer>>,
     asset: Option<Asset>,
     lod: usize,
@@ -83,6 +93,8 @@ struct App {
 
 impl App {
     fn open(&mut self, path: &Path) {
+        // Also on failure, so the error is next to what was asked for.
+        self.tab = Tab::Viewer;
         match Asset::load(path) {
             Ok(asset) => {
                 self.asset = Some(asset);
@@ -295,13 +307,19 @@ impl eframe::App for App {
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
             self.open(&path);
         }
-        egui::TopBottomPanel::top("top").show(ctx, |ui| self.toolbar(ui));
+        self.finder.poll(ctx);
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Files, "Files");
+                ui.selectable_value(&mut self.tab, Tab::Viewer, "Viewer");
+            });
+        });
 
         let mut errors: Vec<String> = self.error.clone().into_iter().collect();
         if let Ok(renderer) = self.renderer.lock() {
             errors.extend(renderer.errors.iter().cloned());
         }
-        if !errors.is_empty() {
+        if self.tab == Tab::Viewer && !errors.is_empty() {
             egui::TopBottomPanel::bottom("errors").show(ctx, |ui| {
                 for e in &errors {
                     ui.colored_label(ui.visuals().error_fg_color, e);
@@ -309,11 +327,22 @@ impl eframe::App for App {
             });
         }
 
-        egui::SidePanel::left("side")
-            .resizable(true)
-            .default_width(300.0)
-            .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui)));
-        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| self.view(ui));
+        match self.tab {
+            Tab::Files => {
+                if let Some(path) = self.finder.show(ctx) {
+                    self.open(&path);
+                    ctx.request_repaint();
+                }
+            }
+            Tab::Viewer => {
+                egui::TopBottomPanel::top("viewer_toolbar").show(ctx, |ui| self.toolbar(ui));
+                egui::SidePanel::left("side")
+                    .resizable(true)
+                    .default_width(300.0)
+                    .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui)));
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.view(ui));
+            }
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -338,6 +367,8 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
             let mut app = App {
+                tab: Tab::Files,
+                finder: Finder::default(),
                 renderer: Arc::new(Mutex::new(Renderer::new(gl)?)),
                 asset: None,
                 lod: 0,
@@ -349,9 +380,13 @@ fn main() -> eframe::Result<()> {
                 textures_dirty: false,
                 fit_requested: false,
             };
-            // `uemodel-viewer model.uemodel`, also used by "Open with".
-            if let Some(path) = std::env::args_os().nth(1) {
-                app.open(Path::new(&path));
+            // A folder argument is scanned; a file (also "Open with") is shown.
+            if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
+                if path.is_dir() {
+                    app.finder.scan(path);
+                } else {
+                    app.open(&path);
+                }
             }
             Ok(Box::new(app))
         }),

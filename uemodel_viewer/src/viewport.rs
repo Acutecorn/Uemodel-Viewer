@@ -455,7 +455,8 @@ fn grid_lines(min: Vec3, max: Vec3) -> Vec<Vertex> {
 
 /// One line from each bone to its parent, in the reference pose.
 fn skeleton_lines(model: &Model) -> Vec<Vertex> {
-    let mut world: Vec<(Vec3, Quat)> = Vec::with_capacity(model.bones.len());
+    // Position, rotation and scale of each bone in model space.
+    let mut world: Vec<(Vec3, Quat, Vec3)> = Vec::with_capacity(model.bones.len());
     let mut out = Vec::new();
     for bone in &model.bones {
         let position = Vec3::from(bone.position);
@@ -464,10 +465,10 @@ fn skeleton_lines(model: &Model) -> Vec<Vertex> {
         // Parents are always stored before their children.
         let parent = usize::try_from(bone.parent).ok().and_then(|p| world.get(p).copied());
         let current = match parent {
-            Some((pp, pr)) => (pp + pr * position, pr * rotation),
-            None => (position, rotation),
+            Some((pp, pr, ps)) => (pp + pr * (ps * position), pr * rotation, ps * Vec3::from(bone.scale)),
+            None => (position, rotation, Vec3::from(bone.scale)),
         };
-        if let Some((pp, _)) = parent {
+        if let Some((pp, ..)) = parent {
             out.push(line_vertex(to_view(pp.to_array())));
             out.push(line_vertex(to_view(current.0.to_array())));
         }
@@ -543,7 +544,7 @@ fn load_texture(gl: &glow::Context, path: &Path) -> Result<glow::Texture, String
             0,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
-            Some(rgba.as_raw()),
+            glow::PixelUnpackData::Slice(Some(rgba.as_raw())),
         );
         gl.generate_mipmap(glow::TEXTURE_2D);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);

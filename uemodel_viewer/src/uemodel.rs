@@ -47,6 +47,8 @@ pub struct Bone {
     pub position: [f32; 3],
     /// Quaternion x, y, z, w, relative to the parent bone.
     pub rotation: [f32; 4],
+    /// Always 1 before file version 10, which does not store it.
+    pub scale: [f32; 3],
 }
 
 struct Reader<'a> {
@@ -140,7 +142,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
                 "SKELETON" => for_each_attribute(a, |key, a| {
                     if key == "BONES" {
                         let count = a.len()?;
-                        read_bones(&mut model.bones, count, a)?;
+                        read_bones(&mut model.bones, count, a, version)?;
                     }
                     Ok(())
                 })?,
@@ -162,7 +164,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
                 }
                 "SKELETON" => for_each_chunk(c, |key, count, c| {
                     if key == "BONES" {
-                        read_bones(&mut model.bones, count, c)?;
+                        read_bones(&mut model.bones, count, c, version)?;
                     }
                     Ok(())
                 })?,
@@ -260,13 +262,14 @@ fn read_lod_array(lod: &mut Lod, key: &str, count: usize, r: &mut Reader, versio
     Ok(())
 }
 
-fn read_bones(bones: &mut Vec<Bone>, count: usize, r: &mut Reader) -> Result<()> {
+fn read_bones(bones: &mut Vec<Bone>, count: usize, r: &mut Reader, version: u8) -> Result<()> {
     for _ in 0..count {
         r.string()?; // bone name
         let parent = r.i32()?;
         let position = r.floats::<3>(1)?[0];
         let rotation = r.floats::<4>(1)?[0];
-        bones.push(Bone { parent, position, rotation });
+        let scale = if version >= ATTRIBUTE_RESTRUCTURE { r.floats::<3>(1)?[0] } else { [1.0; 3] };
+        bones.push(Bone { parent, position, rotation, scale });
     }
     Ok(())
 }
@@ -374,6 +377,26 @@ mod tests {
             assert_eq!(model.lods[0].indices, [0, 1, 2]);
             assert_eq!(model.lods[0].sections[0].index_count, 3);
         }
+    }
+
+    #[test]
+    fn reads_version_10_bones_with_scale() {
+        let mut bones = Vec::new();
+        i(&mut bones, 2);
+        for (name, parent) in [("root", -1), ("child", 0)] {
+            s(&mut bones, name);
+            i(&mut bones, parent);
+            // position, rotation, scale
+            for v in [1.0f32, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 4.0, 5.0, 6.0] {
+                bones.extend(v.to_le_bytes());
+            }
+        }
+        let mut data = Reader { data: &bones };
+        let mut out = Vec::new();
+        let count = data.len().unwrap();
+        read_bones(&mut out, count, &mut data, 10).unwrap();
+        assert!(data.is_empty());
+        assert_eq!((out[1].parent, out[1].scale), (0, [4.0, 5.0, 6.0]));
     }
 
     #[test]
