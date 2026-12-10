@@ -32,16 +32,16 @@ struct Asset {
 impl Asset {
     fn load(path: &Path) -> anyhow::Result<Self> {
         let model = uemodel::parse(&std::fs::read(path)?)?;
-        let mut names: Vec<&str> = Vec::new();
+        let mut names: Vec<(&str, &str)> = Vec::new();
         for section in model.lods.iter().flat_map(|l| &l.sections) {
-            if !names.contains(&section.material.as_str()) {
-                names.push(&section.material);
+            if !names.iter().any(|n| n.0 == section.material) {
+                names.push((&section.material, &section.material_path));
             }
         }
         let mut found = assets::find_materials(path, &names);
         let slots = names
             .iter()
-            .map(|&name| {
+            .map(|&(name, _)| {
                 let material = found.remove(&name.to_lowercase());
                 let (color_map, normal_map) = material.as_ref().map(|m| assets::guess_maps(&m.textures)).unwrap_or_default();
                 Slot { name: name.to_owned(), material, visible: true, alpha_cutout: false, color_map, normal_map }
@@ -185,9 +185,10 @@ impl App {
                 for t in &material.textures {
                     let status = if t.path.is_some() { "" } else { " (file missing)" };
                     let response = ui.label(format!("{}: {}{status}", t.parameter, t.name));
-                    if let Some(p) = &t.path {
-                        response.on_hover_text(p.display().to_string());
-                    }
+                    match &t.path {
+                        Some(p) => response.on_hover_text(p.display().to_string()),
+                        None => response.on_hover_text(format!("Expected at {}", t.game_path)),
+                    };
                 }
             });
         }

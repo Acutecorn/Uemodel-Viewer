@@ -35,6 +35,8 @@ pub struct Lod {
 #[derive(Clone)]
 pub struct Section {
     pub material: String,
+    /// Unreal object path of the material, empty before file version 6.
+    pub material_path: String,
     pub first_index: usize,
     pub index_count: usize,
 }
@@ -247,12 +249,10 @@ fn read_lod_array(lod: &mut Lod, key: &str, count: usize, r: &mut Reader, versio
         "MATERIALS" => {
             for _ in 0..count {
                 let material = r.string()?;
-                if version >= MATERIAL_PATH {
-                    r.string()?; // material object path
-                }
+                let material_path = if version >= MATERIAL_PATH { r.string()? } else { String::new() };
                 let first_index = r.len()?;
                 let faces = r.len()?;
-                lod.sections.push(Section { material, first_index, index_count: faces.saturating_mul(3) });
+                lod.sections.push(Section { material, material_path, first_index, index_count: faces.saturating_mul(3) });
             }
         }
         _ => {}
@@ -290,7 +290,7 @@ fn finish_lod(lod: &mut Lod) -> Result<()> {
         s.index_count = s.index_count.min(total - s.first_index);
     }
     if lod.sections.is_empty() {
-        lod.sections.push(Section { material: "(no material)".into(), first_index: 0, index_count: total });
+        lod.sections.push(Section { material: "(no material)".into(), material_path: String::new(), first_index: 0, index_count: total });
     }
     Ok(())
 }
@@ -401,7 +401,7 @@ mod tests {
                 lod.colors.iter().map(|c| &c.0).collect::<Vec<_>>()
             );
             for s in &lod.sections {
-                println!("   {} first={} count={}", s.material, s.first_index, s.index_count);
+                println!("   {} {} first={} count={}", s.material, s.material_path, s.first_index, s.index_count);
             }
         }
     }
