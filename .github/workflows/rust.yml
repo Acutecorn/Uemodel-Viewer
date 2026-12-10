@@ -1,5 +1,3 @@
-name: Build
-
 on:
   push:
   workflow_dispatch:
@@ -7,6 +5,9 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: uemodel_viewer
     steps:
       - uses: actions/checkout@v7
       - run: cargo test --release --locked
@@ -14,5 +15,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: uemodel-viewer-windows
-          path: target/release/uemodel-viewer.exe
+          path: uemodel_viewer/target/release/uemodel-viewer.exe
           if-no-files-found: error
