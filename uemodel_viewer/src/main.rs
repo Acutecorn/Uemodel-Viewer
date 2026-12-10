@@ -2,16 +2,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod bridge;
 mod finder;
 mod uemodel;
 mod viewport;
 
 use assets::Material;
 use eframe::{egui, egui_glow};
-use finder::Finder;
+use finder::{Finder, Request};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{mpsc::Receiver, Arc, Mutex},
 };
 use viewport::{Camera, DrawSection, Options, Renderer, Shading};
 
@@ -52,6 +53,18 @@ impl Asset {
         Ok(Self { path: path.to_owned(), model: Arc::new(model), slots })
     }
 
+    fn material_maps(&self) -> Vec<bridge::MaterialMaps> {
+        self.slots
+            .iter()
+            .map(|s| bridge::MaterialMaps {
+                name: s.name.clone(),
+                color: s.color_map.clone(),
+                normal: s.normal_map.clone(),
+                alpha_cutout: s.alpha_cutout,
+            })
+            .collect()
+    }
+
     fn slot_index(&self, material: &str) -> usize {
         self.slots.iter().position(|s| s.name == material).unwrap_or(0)
     }
@@ -89,6 +102,9 @@ struct App {
     mesh_dirty: bool,
     textures_dirty: bool,
     fit_requested: bool,
+    /// `Some` while Blender is importing.
+    blender: Option<Receiver<Result<String, String>>>,
+    blender_status: Option<Result<String, String>>,
 }
 
 impl App {
@@ -110,6 +126,28 @@ impl App {
         }
     }
 
+    fn send_to_blender(&mut self, ctx: &egui::Context, asset: &Asset) {
+        self.blender = Some(bridge::send(ctx.clone(), &asset.path, &asset.material_maps()));
+        self.blender_status = Some(Ok("Sending to Blender…".to_owned()));
+    }
+
+    /// Send a file from the list, with the textures the viewer would pick.
+    fn send_file_to_blender(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.blender.is_some() {
+            return;
+        }
+        // The open model keeps any textures chosen by hand.
+        if let Some(asset) = self.asset.take_if(|a| a.path == path) {
+            self.send_to_blender(ctx, &asset);
+            self.asset = Some(asset);
+            return;
+        }
+        match Asset::load(path) {
+            Ok(asset) => self.send_to_blender(ctx, &asset),
+            Err(e) => self.blender_status = Some(Err(format!("Could not read {}: {e:#}", path.display()))),
+        }
+    }
+
     fn open_dialog(&mut self) {
         if let Some(p) = rfd::FileDialog::new().add_filter("UE Model", &["uemodel"]).pick_file() {
             self.open(&p);
@@ -120,6 +158,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open .uemodel").clicked() {
                 self.open_dialog();
+            }
+            let ready = self.asset.is_some() && self.blender.is_none();
+            if ui.add_enabled(ready, egui::Button::new("Send to Blender")).clicked() {
+                if let Some(asset) = self.asset.take() {
+                    self.send_to_blender(ui.ctx(), &asset);
+                    self.asset = Some(asset);
+                }
             }
             ui.separator();
             egui::ComboBox::from_id_salt("shading")
@@ -308,12 +353,32 @@ impl eframe::App for App {
             self.open(&path);
         }
         self.finder.poll(ctx);
+        if let Some(result) = self.blender.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.blender = None;
+            self.blender_status = Some(result);
+        }
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Files, "Files");
                 ui.selectable_value(&mut self.tab, Tab::Viewer, "Viewer");
             });
         });
+
+        if let Some(status) = self.blender_status.clone() {
+            egui::TopBottomPanel::bottom("blender").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.blender.is_some() {
+                        ui.spinner();
+                    } else if ui.small_button("✖").clicked() {
+                        self.blender_status = None;
+                    }
+                    match &status {
+                        Ok(message) => ui.label(message),
+                        Err(message) => ui.colored_label(ui.visuals().error_fg_color, message),
+                    };
+                });
+            });
+        }
 
         let mut errors: Vec<String> = self.error.clone().into_iter().collect();
         if let Ok(renderer) = self.renderer.lock() {
@@ -329,9 +394,13 @@ impl eframe::App for App {
 
         match self.tab {
             Tab::Files => {
-                if let Some(path) = self.finder.show(ctx) {
-                    self.open(&path);
-                    ctx.request_repaint();
+                match self.finder.show(ctx) {
+                    Some(Request::Open(path)) => {
+                        self.open(&path);
+                        ctx.request_repaint();
+                    }
+                    Some(Request::SendToBlender(path)) => self.send_file_to_blender(ctx, &path),
+                    None => {}
                 }
             }
             Tab::Viewer => {
@@ -379,6 +448,8 @@ fn main() -> eframe::Result<()> {
                 mesh_dirty: false,
                 textures_dirty: false,
                 fit_requested: false,
+                blender: None,
+                blender_status: None,
             };
             // A folder argument is scanned; a file (also "Open with") is shown.
             if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {

@@ -42,8 +42,15 @@ const COLUMNS: [(SortColumn, &str); 4] = [
     (SortColumn::Created, "Created date"),
 ];
 
+/// Something the app has to do with a model picked in the list.
+pub enum Request {
+    Open(PathBuf),
+    SendToBlender(PathBuf),
+}
+
 enum Action {
     Open(PathBuf),
+    SendToBlender(PathBuf),
     ShowLocation(PathBuf),
     CopyPath(PathBuf),
 }
@@ -200,8 +207,8 @@ impl Finder {
         self.selected.and_then(|i| self.results.get(i)).map(|f| f.path.clone())
     }
 
-    /// Draw the tab. Returns the model the user asked to open, if any.
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<PathBuf> {
+    /// Draw the tab. Returns what the user asked to do with a model, if anything.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<Request> {
         let mut action = None;
 
         egui::TopBottomPanel::top("finder_toolbar").show(ctx, |ui| {
@@ -239,6 +246,9 @@ impl Finder {
                 let enabled = selected.is_some();
                 if ui.add_enabled(enabled, egui::Button::new("Open in viewer")).clicked() {
                     action = selected.clone().map(Action::Open);
+                }
+                if ui.add_enabled(enabled, egui::Button::new("Send to Blender")).clicked() {
+                    action = selected.clone().map(Action::SendToBlender);
                 }
                 if ui.add_enabled(enabled, egui::Button::new("Open file location")).clicked() {
                     action = selected.clone().map(Action::ShowLocation);
@@ -301,6 +311,7 @@ impl Finder {
                                 }
                             };
                             choose(ui, "Open", Action::Open);
+                            choose(ui, "Send to Blender", Action::SendToBlender);
                             choose(ui, "Open file location", Action::ShowLocation);
                             choose(ui, "Copy path", Action::CopyPath);
                         });
@@ -313,7 +324,8 @@ impl Finder {
         });
 
         match action? {
-            Action::Open(path) => return Some(path),
+            Action::Open(path) => return Some(Request::Open(path)),
+            Action::SendToBlender(path) => return Some(Request::SendToBlender(path)),
             Action::ShowLocation(path) => {
                 if let Err(e) = show_in_file_manager(&path) {
                     self.status = format!("Could not open the location: {e}");
