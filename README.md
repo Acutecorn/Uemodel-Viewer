@@ -7,9 +7,9 @@ I basically made this tool after I started extracting way too many meshes, and i
 
 This tool lets you find all the .uemodel files in a specific folder and preview them. It loads the textures for each mesh using the material JSON that is usually extracted alongside it.
 
-![3D viewer](screenshots/viewer.png)
+![3D viewer](uemodel_viewer/screenshots/viewer.png)
 
-![File finder](screenshots/files.png)
+![File finder](uemodel_viewer/screenshots/finder.png)
 
 Rust desktop viewer for `.uemodel` files ([UEFormat](https://github.com/h4lfheart/UEFormat)).
 
