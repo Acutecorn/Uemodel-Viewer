@@ -51,6 +51,11 @@ fn discover_material_dirs(model: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn subdirectories(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
+}
+
 /// Image files by lowercase file stem, from the `Texture(s)` folders next to
 /// the material JSON, one level above it, and next to the model.
 fn index_textures(material_dir: &Path, model_dir: &Path) -> HashMap<String, PathBuf> {
@@ -100,15 +105,28 @@ fn read_json(path: &Path, wanted: &[(&str, &str)]) -> Option<(String, Value)> {
         None if root.get("Textures").is_some_and(Value::is_object) => path.file_stem()?.to_str()?,
         None => return None,
     };
-    let key = name.to_lowercase();
-    wanted.iter().any(|(n, _)| n.to_lowercase() == key).then(|| (key, root.clone()))
+    // In "/Game/Dir/Package.Material" the two names can differ.
+    let package = |p: &str| p.rsplit('/').next().and_then(|f| f.split('.').next()).map(str::to_lowercase);
+    let lower = name.to_lowercase();
+    wanted
+        .iter()
+        .find(|(n, _)| n.to_lowercase() == lower)
+        .or_else(|| wanted.iter().find(|(_, p)| package(p).as_ref() == Some(&lower)))
+        .map(|(n, _)| (n.to_lowercase(), root.clone()))
 }
 
 fn material(json: PathBuf, root: &Value, model_dir: &Path) -> Material {
     let on_disk = index_textures(json.parent().unwrap_or(model_dir), model_dir);
     let mut entries: Vec<(&str, &str, &str)> = Vec::new(); // parameter, object name, object path
     if let Some(map) = root.get("Textures").and_then(Value::as_object) {
-        entries.extend(map.iter().filter_map(|(parameter, path)| Some((parameter.as_str(), "", path.as_str()?))));
+        entries.extend(map.iter().filter_map(|(parameter, value)| {
+            // Either a path string, or an object like TextureParameterValues uses.
+            let (object_name, object_path) = match value.as_str() {
+                Some(path) => ("", path),
+                None => (value.get("ObjectName").and_then(Value::as_str).unwrap_or(""), value.get("ObjectPath")?.as_str()?),
+            };
+            Some((parameter.as_str(), object_name, object_path))
+        }));
     }
     let list = root.pointer("/Properties/TextureParameterValues").and_then(Value::as_array);
     for t in list.into_iter().flatten() {
@@ -136,7 +154,11 @@ pub fn find_materials(model: &Path, wanted: &[(&str, &str)]) -> HashMap<String, 
         }
     }
     // Then the Material(s) folders around the model.
-    for dir in discover_material_dirs(model) {
+    // JSON files may sit directly in them or one folder down, one per material.
+    let mut dirs = discover_material_dirs(model);
+    let subdirs: Vec<PathBuf> = dirs.iter().flat_map(|d| subdirectories(d)).collect();
+    dirs.extend(subdirs);
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for path in entries.flatten().map(|e| e.path()) {
             if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
@@ -276,5 +298,29 @@ mod tests {
             t.path = Some(PathBuf::from(&t.name));
         }
         println!("guess: {:?}", guess_maps(&textures));
+    }
+
+    #[test]
+    fn reads_object_entries_from_a_subfolder() {
+        let root = std::env::temp_dir().join(format!("uemodel_objects_{}", std::process::id()));
+        let model_dir = root.join("F/027");
+        let json_dir = root.join("F/Material/027/MI_Package");
+        let texture_dir = root.join("F/Material/027/Texture");
+        for dir in [&model_dir, &json_dir, &texture_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(texture_dir.join("T_A_C.png"), b"x").unwrap();
+        let json = r#"{"Textures":{"C":{"ObjectName":"Texture2D'T_A_C'","ObjectPath":"/Game/F/Material/027/Texture/T_A_C.0"}}}"#;
+        let game_path = "/Game/F/Material/027/MI_Package.MI_Object";
+
+        // The file may carry either name.
+        for file in ["MI_Object.json", "MI_Package.json"] {
+            fs::write(json_dir.join(file), json).unwrap();
+            let found = find_materials(&model_dir.join("a.uemodel"), &[("MI_Object", game_path)]);
+            let (color, _) = guess_maps(&found["mi_object"].textures);
+            assert_eq!(color.unwrap().file_name().unwrap(), "T_A_C.png");
+            fs::remove_file(json_dir.join(file)).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
