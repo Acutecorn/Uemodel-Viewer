@@ -27,18 +27,10 @@ You can also drop a `.uemodel` on the window, or use "Open with" in Explorer.
 - Normal maps, wireframe, backface culling, floor grid, reference-pose skeleton
 - Color/normal textures picked from the material JSON, overridable by hand
 
-## Material and texture layout
-
-- `.../SKIN/F/056/model.uemodel` -> `.../SKIN/F/Material/056/*.json`
-- `.../CH_P_EVE_31/model.uemodel` -> `.../CH_P_EVE_31/Materials/*.json`
-
-A JSON is used when its `Name` equals a material name stored in the mesh.
-Textures are looked up in `Texture/` or `Textures/` next to the JSON, one level
-above it, or next to the model.
 
 ## Limits
 
-- UEFormat versions 4 to 10 (plain, GZIP or ZSTD). Only version 9 has been tried on a real asset.
+- UEFormat versions 4 to 10 (plain, GZIP or ZSTD).
 - The preview does not reproduce Unreal material graphs (masks, tinting, hair, etc.).
 - No animation, morph targets or collision display.
 
