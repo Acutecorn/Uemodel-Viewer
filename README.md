@@ -1,9 +1,15 @@
 # UEModel Previewer
 
+# Disclaimer: This app was made using Claude
+
+
 I basically made this tool after I started extracting way too many meshes, and it became quite tedious to find the one I wanted. Opening Blender and importing them one by one just to see each mesh, or having to go through all the folders in FModel again, was too time-consuming.
 
 This tool lets you find all the .uemodel files in a specific folder and preview them. It loads the textures for each mesh using the material JSON that is usually extracted alongside it.
 
+![3D viewer](screenshots/viewer.png)
+
+![File finder](screenshots/files.png)
 
 Rust desktop viewer for `.uemodel` files ([UEFormat](https://github.com/h4lfheart/UEFormat)).
 
