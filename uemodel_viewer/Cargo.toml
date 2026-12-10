@@ -15,5 +15,8 @@ flate2 = "1"
 glam = "0.29"
 ruzstd = "0.7"
 
+[build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 strip = true

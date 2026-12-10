@@ -41,3 +41,11 @@ above it, or next to the model.
 - UEFormat versions 4 to 10 (plain, GZIP or ZSTD). Only version 9 has been tried on a real asset.
 - The preview does not reproduce Unreal material graphs (masks, tinting, hair, etc.).
 - No animation, morph targets or collision display.
+
+## Credits
+
+- [UEFormat](https://github.com/h4lfheart/UEFormat) by h4lfheart (GPL-3.0): the `.uemodel`
+  format. `src/uemodel.rs` was written from its format documentation and Blender importer.
+- Christian Schüler, "Normal Mapping Without Precomputed Tangents": the method used in the
+  normal map shader.
+- [egui/eframe](https://github.com/emilk/egui) and the other crates listed in `Cargo.toml`.
