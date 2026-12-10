@@ -2,14 +2,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod bridge;
+mod console;
+mod finder;
+mod psk;
 mod uemodel;
 mod viewport;
 
 use assets::Material;
 use eframe::{egui, egui_glow};
+use finder::{Finder, Request};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{mpsc::Receiver, Arc, Mutex},
 };
 use viewport::{Camera, DrawSection, Options, Renderer, Shading};
 
@@ -31,7 +36,13 @@ struct Asset {
 
 impl Asset {
     fn load(path: &Path) -> anyhow::Result<Self> {
-        let model = uemodel::parse(&std::fs::read(path)?)?;
+        let bytes = std::fs::read(path)?;
+        let is_psk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("psk") || e.eq_ignore_ascii_case("pskx"));
+        let model = if is_psk {
+            psk::parse(&bytes, &path.file_stem().unwrap_or_default().to_string_lossy())?
+        } else {
+            uemodel::parse(&bytes)?
+        };
         let mut names: Vec<(&str, &str)> = Vec::new();
         for section in model.lods.iter().flat_map(|l| &l.sections) {
             if !names.iter().any(|n| n.0 == section.material) {
@@ -39,19 +50,69 @@ impl Asset {
             }
         }
         let mut found = assets::find_materials(path, &names);
-        let slots = names
+        let slots: Vec<Slot> = names
             .iter()
             .map(|&(name, _)| {
                 let material = found.remove(&name.to_lowercase());
-                let (color_map, normal_map) = material.as_ref().map(|m| assets::guess_maps(&m.textures)).unwrap_or_default();
-                Slot { name: name.to_owned(), material, visible: true, alpha_cutout: false, color_map, normal_map }
+                let (color_map, normal_map) = material.as_ref().map(|m| assets::guess_maps(name, &m.textures)).unwrap_or_default();
+                let visible = !assets::is_effect_layer(name, material.as_ref());
+                Slot { name: name.to_owned(), material, visible, alpha_cutout: false, color_map, normal_map }
             })
             .collect();
+        report_materials(path, &slots);
         Ok(Self { path: path.to_owned(), model: Arc::new(model), slots })
+    }
+
+    fn material_maps(&self) -> Vec<bridge::MaterialMaps> {
+        self.slots
+            .iter()
+            .map(|s| bridge::MaterialMaps {
+                name: s.name.clone(),
+                color: s.color_map.clone(),
+                normal: s.normal_map.clone(),
+                alpha_cutout: s.alpha_cutout,
+                hidden: !s.visible,
+            })
+            .collect()
     }
 
     fn slot_index(&self, material: &str) -> usize {
         self.slots.iter().position(|s| s.name == material).unwrap_or(0)
+    }
+}
+
+/// Explain in the console why a part might show up without textures.
+fn report_materials(path: &Path, slots: &[Slot]) {
+    console::info(format!("Loaded {}", path.display()));
+    let mut unused = std::collections::BTreeSet::new();
+    for slot in slots {
+        let name = &slot.name;
+        if !slot.visible {
+            console::info(format!("{name}: effect layer, hidden. Tick it in the material list to show it."));
+            continue;
+        }
+        let Some(material) = &slot.material else {
+            console::warn(format!("{name}: no material JSON found"));
+            continue;
+        };
+        // Only a missing map that leaves the part without one is worth a warning.
+        for t in material.textures.iter().filter(|t| t.path.is_none()) {
+            let (color, normal) = assets::is_color_or_normal(t);
+            if (color && slot.color_map.is_none()) || (normal && slot.normal_map.is_none()) {
+                console::warn(format!("{name}: texture file missing for {} ({})", t.parameter, t.game_path));
+            } else {
+                unused.insert(t.game_path.as_str());
+            }
+        }
+        if slot.color_map.is_none() {
+            console::warn(format!("{name}: no color texture picked from {}", material.json.display()));
+        }
+    }
+    if !unused.is_empty() {
+        console::info(format!(
+            "{} effect or extra textures were not found; the preview does not need them (see Texture parameters).",
+            unused.len()
+        ));
     }
 }
 
@@ -68,46 +129,91 @@ fn palette(i: usize) -> [f32; 3] {
     COLORS[i % COLORS.len()]
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Files,
+    Viewer,
+}
+
 struct App {
+    tab: Tab,
+    finder: Finder,
     renderer: Arc<Mutex<Renderer>>,
     asset: Option<Asset>,
     lod: usize,
     selected: usize,
     camera: Camera,
     options: Options,
-    error: Option<String>,
+    console_open: bool,
     mesh_dirty: bool,
     textures_dirty: bool,
     fit_requested: bool,
+    /// `Some` while Blender is importing.
+    blender: Option<Receiver<Result<String, String>>>,
+    blender_status: Option<Result<String, String>>,
 }
 
 impl App {
     fn open(&mut self, path: &Path) {
+        // Also on failure, so the error is next to what was asked for.
+        self.tab = Tab::Viewer;
         match Asset::load(path) {
             Ok(asset) => {
                 self.asset = Some(asset);
                 self.lod = 0;
                 self.selected = 0;
-                self.error = None;
                 self.mesh_dirty = true;
                 self.textures_dirty = true;
                 self.fit_requested = true;
             }
             // Keep showing the previous model.
-            Err(e) => self.error = Some(format!("Could not open {}: {e:#}", path.display())),
+            Err(e) => console::error(format!("Could not open {}: {e:#}", path.display())),
+        }
+    }
+
+    fn send_to_blender(&mut self, ctx: &egui::Context, asset: &Asset) {
+        self.blender = Some(bridge::send(ctx.clone(), &asset.path, &asset.material_maps()));
+        self.blender_status = Some(Ok("Sending to Blender…".to_owned()));
+    }
+
+    /// Send a file from the list, with the textures the viewer would pick.
+    fn send_file_to_blender(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.blender.is_some() {
+            return;
+        }
+        // The open model keeps any textures chosen by hand.
+        if let Some(asset) = self.asset.take_if(|a| a.path == path) {
+            self.send_to_blender(ctx, &asset);
+            self.asset = Some(asset);
+            return;
+        }
+        match Asset::load(path) {
+            Ok(asset) => self.send_to_blender(ctx, &asset),
+            Err(e) => {
+                let message = format!("Could not read {}: {e:#}", path.display());
+                console::error(message.clone());
+                self.blender_status = Some(Err(message));
+            }
         }
     }
 
     fn open_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("UE Model", &["uemodel"]).pick_file() {
+        if let Some(p) = rfd::FileDialog::new().add_filter("Models", &["uemodel", "pskx", "psk"]).pick_file() {
             self.open(&p);
         }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open .uemodel").clicked() {
+            if ui.button("Open model").clicked() {
                 self.open_dialog();
+            }
+            let ready = self.asset.is_some() && self.blender.is_none();
+            if ui.add_enabled(ready, egui::Button::new("Send to Blender")).clicked() {
+                if let Some(asset) = self.asset.take() {
+                    self.send_to_blender(ui.ctx(), &asset);
+                    self.asset = Some(asset);
+                }
             }
             ui.separator();
             egui::ComboBox::from_id_salt("shading")
@@ -131,7 +237,7 @@ impl App {
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let Some(asset) = &mut self.asset else {
-            ui.label("Open a .uemodel file, or drop one on this window.");
+            ui.label("Open a .uemodel or .pskx file, or drop one on this window.");
             return;
         };
         let model = asset.model.clone();
@@ -152,7 +258,7 @@ impl App {
         }
         let lod = &model.lods[self.lod];
         ui.label(format!("{} vertices, {} triangles", lod.positions.len(), lod.indices.len() / 3));
-        ui.label(format!("{} bones, {} UV channels, UEFormat v{}", model.bones.len(), lod.uvs.len(), model.version));
+        ui.label(format!("{} bones, {} UV channels, {}", model.bones.len(), lod.uvs.len(), model.format));
         ui.separator();
 
         ui.heading("Materials");
@@ -197,7 +303,7 @@ impl App {
     fn view(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let Some(asset) = &self.asset else {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Drop a .uemodel here", egui::FontId::proportional(20.0), ui.visuals().weak_text_color());
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "Drop a .uemodel or .pskx here", egui::FontId::proportional(20.0), ui.visuals().weak_text_color());
             return;
         };
         let lod = &asset.model.lods[self.lod];
@@ -295,25 +401,69 @@ impl eframe::App for App {
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
             self.open(&path);
         }
-        egui::TopBottomPanel::top("top").show(ctx, |ui| self.toolbar(ui));
-
-        let mut errors: Vec<String> = self.error.clone().into_iter().collect();
-        if let Ok(renderer) = self.renderer.lock() {
-            errors.extend(renderer.errors.iter().cloned());
+        self.finder.poll(ctx);
+        if let Some(result) = self.blender.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.blender = None;
+            match &result {
+                Ok(message) => console::info(message.clone()),
+                Err(message) => console::error(message.clone()),
+            }
+            self.blender_status = Some(result);
         }
-        if !errors.is_empty() {
-            egui::TopBottomPanel::bottom("errors").show(ctx, |ui| {
-                for e in &errors {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Files, "Files");
+                ui.selectable_value(&mut self.tab, Tab::Viewer, "Viewer");
+                ui.separator();
+                ui.toggle_value(&mut self.console_open, "Console");
+            });
+        });
+
+        // Errors open the console by themselves.
+        if console::unseen_errors() > 0 {
+            self.console_open = true;
+        }
+
+        if let Some(status) = self.blender_status.clone() {
+            egui::TopBottomPanel::bottom("blender").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if self.blender.is_some() {
+                        ui.spinner();
+                    } else if ui.small_button("✖").clicked() {
+                        self.blender_status = None;
+                    }
+                    match &status {
+                        Ok(message) => ui.label(message),
+                        Err(message) => ui.colored_label(ui.visuals().error_fg_color, message),
+                    };
+                });
             });
         }
 
-        egui::SidePanel::left("side")
-            .resizable(true)
-            .default_width(300.0)
-            .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui)));
-        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| self.view(ui));
+        if self.console_open {
+            egui::TopBottomPanel::bottom("console").resizable(true).default_height(160.0).show(ctx, console::show);
+        }
+
+        match self.tab {
+            Tab::Files => {
+                match self.finder.show(ctx) {
+                    Some(Request::Open(path)) => {
+                        self.open(&path);
+                        ctx.request_repaint();
+                    }
+                    Some(Request::SendToBlender(path)) => self.send_file_to_blender(ctx, &path),
+                    None => {}
+                }
+            }
+            Tab::Viewer => {
+                egui::TopBottomPanel::top("viewer_toolbar").show(ctx, |ui| self.toolbar(ui));
+                egui::SidePanel::left("side")
+                    .resizable(true)
+                    .default_width(300.0)
+                    .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui)));
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.view(ui));
+            }
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -338,20 +488,28 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             let gl = cc.gl.as_ref().ok_or("OpenGL is not available")?;
             let mut app = App {
+                tab: Tab::Files,
+                finder: Finder::default(),
                 renderer: Arc::new(Mutex::new(Renderer::new(gl)?)),
                 asset: None,
                 lod: 0,
                 selected: 0,
                 camera: Camera::default(),
                 options: Options::default(),
-                error: None,
+                console_open: false,
                 mesh_dirty: false,
                 textures_dirty: false,
                 fit_requested: false,
+                blender: None,
+                blender_status: None,
             };
-            // `uemodel-viewer model.uemodel`, also used by "Open with".
-            if let Some(path) = std::env::args_os().nth(1) {
-                app.open(Path::new(&path));
+            // A folder argument is scanned; a file (also "Open with") is shown.
+            if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
+                if path.is_dir() {
+                    app.finder.scan(path);
+                } else {
+                    app.open(&path);
+                }
             }
             Ok(Box::new(app))
         }),

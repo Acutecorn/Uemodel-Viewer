@@ -1,0 +1,101 @@
+//! Sends a model to the "UEModel Viewer Bridge" add-on running in Blender
+//! (`blender/uemodel_viewer_bridge.py`).
+
+use eframe::egui;
+use serde_json::{json, Map, Value};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
+};
+
+/// Must match `PORT` in the add-on.
+const PORT: u16 = 47821;
+
+pub struct MaterialMaps {
+    pub name: String,
+    pub color: Option<PathBuf>,
+    pub normal: Option<PathBuf>,
+    pub alpha_cutout: bool,
+    /// Hidden in the viewer: made transparent in Blender.
+    pub hidden: bool,
+}
+
+/// Blender runs in another folder, so every path has to be absolute.
+fn absolute(path: &Path) -> String {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned()).to_string_lossy().into_owned()
+}
+
+fn request(model: &Path, materials: &[MaterialMaps]) -> Value {
+    let materials: Map<String, Value> = materials
+        .iter()
+        .map(|m| {
+            let maps = json!({
+                "color": m.color.as_deref().map(absolute),
+                "normal": m.normal.as_deref().map(absolute),
+                "alpha_cutout": m.alpha_cutout,
+                "hidden": m.hidden,
+            });
+            (m.name.clone(), maps)
+        })
+        .collect();
+    json!({ "app": "uemodel-viewer", "model": absolute(model), "materials": materials })
+}
+
+fn exchange(address: SocketAddr, request: &Value) -> Result<String, String> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).map_err(|_| {
+        "Blender is not listening. Open Blender and enable the \"UEModel Viewer Bridge\" add-on.".to_owned()
+    })?;
+    let lost = |e: std::io::Error| format!("Lost the connection to Blender: {e}");
+    // Large models take a while to import.
+    stream.set_read_timeout(Some(Duration::from_secs(180))).map_err(lost)?;
+    stream.write_all(format!("{request}\n").as_bytes()).map_err(lost)?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).map_err(lost)?;
+    let reply: Value = serde_json::from_str(&line).map_err(|_| "Blender closed the connection without answering.".to_owned())?;
+    let message = reply["message"].as_str().unwrap_or("").to_owned();
+    if reply["ok"].as_bool() == Some(true) {
+        Ok(message)
+    } else {
+        Err(format!("Blender could not import it: {message}"))
+    }
+}
+
+/// Send without blocking the UI. The result arrives on the returned channel.
+pub fn send(ctx: egui::Context, model: &Path, materials: &[MaterialMaps]) -> Receiver<Result<String, String>> {
+    let request = request(model, materials);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(exchange(SocketAddr::from(([127, 0, 0, 1], PORT)), &request));
+        ctx.request_repaint();
+    });
+    receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn sends_one_line_and_reads_the_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            stream.write_all(b"{\"ok\": true, \"message\": \"done\"}\n").unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        });
+        let materials = [MaterialMaps { name: "MI_A".into(), color: Some("a.png".into()), normal: None, alpha_cutout: true, hidden: false }];
+        assert_eq!(exchange(address, &request(Path::new("a.uemodel"), &materials)).unwrap(), "done");
+        let received = server.join().unwrap();
+        assert!(Path::new(received["model"].as_str().unwrap()).is_absolute());
+        assert!(received["materials"]["MI_A"]["normal"].is_null());
+        assert_eq!(received["materials"]["MI_A"]["alpha_cutout"], true);
+    }
+}

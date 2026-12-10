@@ -1,6 +1,9 @@
 //! Orbit camera and OpenGL renderer for the 3D view.
 
-use crate::uemodel::{Lod, Model};
+use crate::{
+    console,
+    uemodel::{Lod, Model},
+};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Quat, Vec3};
 use std::{
@@ -161,7 +164,6 @@ pub struct Renderer {
     skeleton: Option<Buffer>,
     /// `None` records a texture that failed to load, so it is not retried every frame.
     textures: HashMap<PathBuf, Option<glow::Texture>>,
-    pub errors: Vec<String>,
 }
 
 const VERTEX_SHADER: &str = r#"#version 330 core
@@ -266,7 +268,7 @@ impl Renderer {
             }
             program
         };
-        Ok(Self { program, mesh: None, grid: None, skeleton: None, textures: HashMap::new(), errors: Vec::new() })
+        Ok(Self { program, mesh: None, grid: None, skeleton: None, textures: HashMap::new() })
     }
 
     /// Replace the uploaded geometry with one LOD of `model`.
@@ -292,11 +294,11 @@ impl Renderer {
         for old in [self.mesh.take(), self.grid.take(), self.skeleton.take()].into_iter().flatten() {
             delete_buffer(gl, old);
         }
-        self.mesh = upload(gl, &vertices, Some(&lod.indices), &mut self.errors);
-        self.grid = upload(gl, &grid_lines(min, max), None, &mut self.errors);
+        self.mesh = upload(gl, &vertices, Some(&lod.indices));
+        self.grid = upload(gl, &grid_lines(min, max), None);
         let bones = skeleton_lines(model);
         if !bones.is_empty() {
-            self.skeleton = upload(gl, &bones, None, &mut self.errors);
+            self.skeleton = upload(gl, &bones, None);
         }
     }
 
@@ -305,7 +307,6 @@ impl Renderer {
             // SAFETY: the texture was created on this context and is dropped from the map.
             unsafe { gl.delete_texture(texture) };
         }
-        self.errors.clear();
     }
 
     fn texture(&mut self, gl: &glow::Context, path: &Path) -> Option<glow::Texture> {
@@ -315,7 +316,7 @@ impl Renderer {
         let texture = match load_texture(gl, path) {
             Ok(t) => Some(t),
             Err(e) => {
-                self.errors.push(format!("{}: {e}", path.display()));
+                console::error(format!("Texture {}: {e}", path.display()));
                 None
             }
         };
@@ -455,7 +456,8 @@ fn grid_lines(min: Vec3, max: Vec3) -> Vec<Vertex> {
 
 /// One line from each bone to its parent, in the reference pose.
 fn skeleton_lines(model: &Model) -> Vec<Vertex> {
-    let mut world: Vec<(Vec3, Quat)> = Vec::with_capacity(model.bones.len());
+    // Position, rotation and scale of each bone in model space.
+    let mut world: Vec<(Vec3, Quat, Vec3)> = Vec::with_capacity(model.bones.len());
     let mut out = Vec::new();
     for bone in &model.bones {
         let position = Vec3::from(bone.position);
@@ -464,10 +466,10 @@ fn skeleton_lines(model: &Model) -> Vec<Vertex> {
         // Parents are always stored before their children.
         let parent = usize::try_from(bone.parent).ok().and_then(|p| world.get(p).copied());
         let current = match parent {
-            Some((pp, pr)) => (pp + pr * position, pr * rotation),
-            None => (position, rotation),
+            Some((pp, pr, ps)) => (pp + pr * (ps * position), pr * rotation, ps * Vec3::from(bone.scale)),
+            None => (position, rotation, Vec3::from(bone.scale)),
         };
-        if let Some((pp, _)) = parent {
+        if let Some((pp, ..)) = parent {
             out.push(line_vertex(to_view(pp.to_array())));
             out.push(line_vertex(to_view(current.0.to_array())));
         }
@@ -476,7 +478,7 @@ fn skeleton_lines(model: &Model) -> Vec<Vertex> {
     out
 }
 
-fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>, errors: &mut Vec<String>) -> Option<Buffer> {
+fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>) -> Option<Buffer> {
     // SAFETY: the attribute layout below matches `Vertex` (repr(C)).
     let result = unsafe {
         (|| -> Result<Buffer, String> {
@@ -505,7 +507,7 @@ fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>, erro
             Ok(Buffer { vao, vbo, ebo, count: count as i32 })
         })()
     };
-    result.map_err(|e| errors.push(format!("GPU upload failed: {e}"))).ok()
+    result.map_err(|e| console::error(format!("GPU upload failed: {e}"))).ok()
 }
 
 fn delete_buffer(gl: &glow::Context, buffer: Buffer) {
@@ -543,7 +545,7 @@ fn load_texture(gl: &glow::Context, path: &Path) -> Result<glow::Texture, String
             0,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
-            Some(rgba.as_raw()),
+            glow::PixelUnpackData::Slice(Some(rgba.as_raw())),
         );
         gl.generate_mipmap(glow::TEXTURE_2D);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);

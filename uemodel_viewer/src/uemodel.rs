@@ -15,7 +15,8 @@ const LATEST: u8 = 10;
 #[derive(Default)]
 pub struct Model {
     pub name: String,
-    pub version: u8,
+    /// What to show in the UI, such as "UEFormat v10".
+    pub format: String,
     pub lods: Vec<Lod>,
     pub bones: Vec<Bone>,
 }
@@ -47,6 +48,8 @@ pub struct Bone {
     pub position: [f32; 3],
     /// Quaternion x, y, z, w, relative to the parent bone.
     pub rotation: [f32; 4],
+    /// Always 1 before file version 10, which does not store it.
+    pub scale: [f32; 3],
 }
 
 struct Reader<'a> {
@@ -123,7 +126,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
         r = Reader { data: &decompressed };
     }
 
-    let mut model = Model { name, version, ..Default::default() };
+    let mut model = Model { name, format: format!("UEFormat v{version}"), ..Default::default() };
     if version >= ATTRIBUTE_RESTRUCTURE {
         for_each_attribute(&mut r, |key, a| {
             match key {
@@ -140,7 +143,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
                 "SKELETON" => for_each_attribute(a, |key, a| {
                     if key == "BONES" {
                         let count = a.len()?;
-                        read_bones(&mut model.bones, count, a)?;
+                        read_bones(&mut model.bones, count, a, version)?;
                     }
                     Ok(())
                 })?,
@@ -162,7 +165,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
                 }
                 "SKELETON" => for_each_chunk(c, |key, count, c| {
                     if key == "BONES" {
-                        read_bones(&mut model.bones, count, c)?;
+                        read_bones(&mut model.bones, count, c, version)?;
                     }
                     Ok(())
                 })?,
@@ -260,19 +263,20 @@ fn read_lod_array(lod: &mut Lod, key: &str, count: usize, r: &mut Reader, versio
     Ok(())
 }
 
-fn read_bones(bones: &mut Vec<Bone>, count: usize, r: &mut Reader) -> Result<()> {
+fn read_bones(bones: &mut Vec<Bone>, count: usize, r: &mut Reader, version: u8) -> Result<()> {
     for _ in 0..count {
         r.string()?; // bone name
         let parent = r.i32()?;
         let position = r.floats::<3>(1)?[0];
         let rotation = r.floats::<4>(1)?[0];
-        bones.push(Bone { parent, position, rotation });
+        let scale = if version >= ATTRIBUTE_RESTRUCTURE { r.floats::<3>(1)?[0] } else { [1.0; 3] };
+        bones.push(Bone { parent, position, rotation, scale });
     }
     Ok(())
 }
 
 /// Validate everything the renderer indexes with, so bad files cannot reach the GPU.
-fn finish_lod(lod: &mut Lod) -> Result<()> {
+pub(crate) fn finish_lod(lod: &mut Lod) -> Result<()> {
     let vertices = lod.positions.len();
     ensure!(lod.indices.len() % 3 == 0, "index count is not a multiple of 3");
     ensure!(lod.indices.iter().all(|&i| (i as usize) < vertices), "vertex index out of range");
@@ -377,6 +381,26 @@ mod tests {
     }
 
     #[test]
+    fn reads_version_10_bones_with_scale() {
+        let mut bones = Vec::new();
+        i(&mut bones, 2);
+        for (name, parent) in [("root", -1), ("child", 0)] {
+            s(&mut bones, name);
+            i(&mut bones, parent);
+            // position, rotation, scale
+            for v in [1.0f32, 2.0, 3.0, 0.0, 0.0, 0.0, 1.0, 4.0, 5.0, 6.0] {
+                bones.extend(v.to_le_bytes());
+            }
+        }
+        let mut data = Reader { data: &bones };
+        let mut out = Vec::new();
+        let count = data.len().unwrap();
+        read_bones(&mut out, count, &mut data, 10).unwrap();
+        assert!(data.is_empty());
+        assert_eq!((out[1].parent, out[1].scale), (0, [4.0, 5.0, 6.0]));
+    }
+
+    #[test]
     fn rejects_bad_input_without_panicking() {
         assert!(parse(&triangle(None, [0, 1, 9])).is_err());
         let good = triangle(None, [0, 1, 2]);
@@ -390,7 +414,7 @@ mod tests {
     fn reads_sample_if_provided() {
         let Ok(path) = std::env::var("UEMODEL_SAMPLE") else { return };
         let model = parse(&std::fs::read(path).unwrap()).unwrap();
-        println!("{} v{} bones={}", model.name, model.version, model.bones.len());
+        println!("{} {} bones={}", model.name, model.format, model.bones.len());
         for lod in &model.lods {
             println!(
                 "{}: verts={} tris={} uv_channels={} color_layers={:?}",
