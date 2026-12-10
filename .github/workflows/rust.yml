@@ -1,5 +1,10 @@
 on:
   push:
+    paths-ignore:
+      - '**.md'
+      - 'screenshots/**'
+      - '**/screenshots/**'
+      - 'LICENSE'
   workflow_dispatch:
 
 jobs:
