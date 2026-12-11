@@ -346,6 +346,9 @@ impl Finder {
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut clicked_sort = None;
             let visible = self.visible();
+            // Rows grow with the font size.
+            let text_height = ui.text_style_height(&egui::TextStyle::Body);
+            let row_height = (text_height + 10.0).max(24.0);
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
@@ -354,7 +357,7 @@ impl Finder {
                 .column(Column::remainder().at_least(200.0).clip(true))
                 .column(Column::initial(145.0).at_least(120.0))
                 .column(Column::initial(145.0).at_least(120.0))
-                .header(26.0, |mut header| {
+                .header(row_height + 2.0, |mut header| {
                     for (column, label) in COLUMNS {
                         header.col(|ui| {
                             let arrow = match (self.sort_column == column, self.sort_ascending) {
@@ -369,7 +372,7 @@ impl Finder {
                     }
                 })
                 .body(|body| {
-                    body.rows(24.0, visible.len(), |mut row| {
+                    body.rows(row_height, visible.len(), |mut row| {
                         let index = visible[row.index()];
                         let item = &self.results[index];
                         row.set_selected(self.selected == Some(index));

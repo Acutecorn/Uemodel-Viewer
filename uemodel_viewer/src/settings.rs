@@ -1,5 +1,6 @@
 //! The few choices that are remembered between runs.
 
+use crate::appearance::Appearance;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -12,6 +13,7 @@ use std::{
 pub struct Settings {
     /// Folder the Files tab lists when the app starts.
     pub default_folder: Option<PathBuf>,
+    pub appearance: Appearance,
 }
 
 /// `%APPDATA%` on Windows, `~/.config` elsewhere.

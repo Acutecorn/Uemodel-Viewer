@@ -1,6 +1,7 @@
 //! The "Settings" tab.
 
 use crate::{
+    appearance::{self, Appearance, Rgb},
     associate, console,
     settings::{self, Settings},
 };
@@ -13,6 +14,8 @@ pub struct SettingsTab {
     /// Read when the tab is first shown, and again after a change.
     status: Option<associate::Status>,
     message: Option<Result<String, String>>,
+    /// A change still to be written, once the mouse button is let go.
+    unsaved: bool,
 }
 
 impl SettingsTab {
@@ -22,6 +25,10 @@ impl SettingsTab {
 
     fn set_folder(&mut self, folder: Option<PathBuf>) {
         self.settings.default_folder = folder;
+        self.save();
+    }
+
+    fn save(&mut self) {
         self.message = Some(match self.settings.save() {
             Ok(()) => Ok("Saved.".to_owned()),
             Err(e) => Err(format!("Could not save the settings: {e:#}")),
@@ -58,6 +65,10 @@ impl SettingsTab {
         }
 
         ui.add_space(16.0);
+        ui.heading("Appearance");
+        self.appearance(ui);
+
+        ui.add_space(16.0);
         ui.heading("Open model files with this app");
         self.associations(ui);
 
@@ -69,6 +80,44 @@ impl SettingsTab {
             };
         }
         chosen
+    }
+
+    fn appearance(&mut self, ui: &mut egui::Ui) {
+        let before = self.settings.appearance;
+        let look = &mut self.settings.appearance;
+        let visuals = ui.visuals().clone();
+        egui::Grid::new("appearance").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("Font size");
+            ui.horizontal(|ui| {
+                if ui.button(" − ").clicked() {
+                    look.font_size -= 1.0;
+                }
+                ui.label(format!("{:.0}", look.font_size));
+                if ui.button(" + ").clicked() {
+                    look.font_size += 1.0;
+                }
+                look.font_size = look.font_size.clamp(*appearance::FONT_SIZES.start(), *appearance::FONT_SIZES.end());
+            });
+            ui.end_row();
+            color_row(ui, "Font color", &mut look.text, visuals.text_color());
+            color_row(ui, "App color", &mut look.background, visuals.panel_fill);
+            color_row(ui, "Highlight color", &mut look.highlight, visuals.selection.bg_fill);
+        });
+        if look.text_is_unreadable(&visuals) {
+            ui.label("The font color is too close to the app color, so it is not being used.");
+        }
+        if ui.button("Reset appearance").clicked() {
+            *look = Appearance::default();
+        }
+
+        if *look != before {
+            look.apply(ui.ctx());
+            self.unsaved = true;
+        }
+        if self.unsaved && !ui.input(|i| i.pointer.any_down()) {
+            self.unsaved = false;
+            self.save();
+        }
     }
 
     fn associations(&mut self, ui: &mut egui::Ui) {
@@ -122,4 +171,19 @@ impl SettingsTab {
             }
         }
     }
+}
+
+/// A color picker with a way back to the theme's own color.
+fn color_row(ui: &mut egui::Ui, label: &str, choice: &mut Option<Rgb>, current: egui::Color32) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        let mut rgb = choice.unwrap_or([current.r(), current.g(), current.b()]);
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            *choice = Some(rgb);
+        }
+        if ui.add_enabled(choice.is_some(), egui::Button::new("Default")).clicked() {
+            *choice = None;
+        }
+    });
+    ui.end_row();
 }

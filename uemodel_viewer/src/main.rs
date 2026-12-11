@@ -1,6 +1,7 @@
 // No console window next to the app in Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appearance;
 mod assets;
 mod associate;
 mod bridge;
@@ -377,7 +378,10 @@ impl App {
         let lod_index = self.lod;
         let upload_mesh = std::mem::take(&mut self.mesh_dirty);
         let drop_textures = std::mem::take(&mut self.textures_dirty);
-        let options = self.options;
+        let appearance = self.settings.settings.appearance;
+        let options = Options { background: appearance.view_background(), ..self.options };
+        // The 3D view stays dark unless the app color is changed.
+        let overlay = if appearance.background.is_some() { ui.visuals().text_color() } else { egui::Color32::from_gray(140) };
         let camera = self.camera;
         let callback = egui_glow::CallbackFn::new(move |_, painter| {
             let gl = painter.gl();
@@ -396,8 +400,8 @@ impl App {
             rect.left_bottom() + egui::vec2(8.0, -8.0),
             egui::Align2::LEFT_BOTTOM,
             "Drag: rotate   Right drag / Shift drag: pan   Wheel: zoom   Double click: reset",
-            egui::FontId::proportional(12.0),
-            egui::Color32::from_gray(140),
+            egui::TextStyle::Small.resolve(ui.style()),
+            overlay,
         );
     }
 }
@@ -501,9 +505,11 @@ impl eframe::App for App {
             }
             Tab::Settings => {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if let Some(folder) = self.settings.show(ui) {
-                        self.finder.use_folder(folder);
-                    }
+                    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        if let Some(folder) = self.settings.show(ui) {
+                            self.finder.use_folder(folder);
+                        }
+                    });
                 });
             }
             Tab::Viewer => {
@@ -555,6 +561,7 @@ fn main() -> eframe::Result<()> {
                 blender: None,
                 blender_status: None,
             };
+            app.settings.settings.appearance.apply(&cc.egui_ctx);
             if let Some(folder) = app.settings.settings.default_folder.clone() {
                 app.finder.use_folder(folder);
             }

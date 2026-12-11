@@ -141,12 +141,13 @@ pub struct Options {
     pub skeleton: bool,
     pub normal_maps: bool,
     pub packed_maps: bool,
+    pub background: [f32; 3],
     pub cull_backfaces: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { shading: Shading::Textured, wireframe: false, grid: true, skeleton: false, normal_maps: true, packed_maps: true, cull_backfaces: false }
+        Self { shading: Shading::Textured, wireframe: false, grid: true, skeleton: false, normal_maps: true, packed_maps: true, background: [0.105, 0.115, 0.13], cull_backfaces: false }
     }
 }
 
@@ -411,7 +412,8 @@ impl Renderer {
         // SAFETY: all objects belong to this context, and index ranges were
         // validated by the parser.
         unsafe {
-            gl.clear_color(0.105, 0.115, 0.13, 1.0);
+            let [r, g, b] = options.background;
+            gl.clear_color(r, g, b, 1.0);
             gl.depth_mask(true);
             gl.clear_depth_f32(1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
