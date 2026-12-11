@@ -2,16 +2,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod associate;
 mod bridge;
 mod console;
 mod finder;
 mod psk;
+mod settings;
+mod settings_tab;
 mod uemodel;
 mod viewport;
 
-use assets::Material;
+use assets::{Channels, Material};
 use eframe::{egui, egui_glow};
 use finder::{Finder, Request};
+use settings_tab::SettingsTab;
 use std::{
     path::{Path, PathBuf},
     sync::{mpsc::Receiver, Arc, Mutex},
@@ -26,6 +30,8 @@ struct Slot {
     alpha_cutout: bool,
     color_map: Option<PathBuf>,
     normal_map: Option<PathBuf>,
+    packed_map: Option<PathBuf>,
+    channels: Channels,
 }
 
 struct Asset {
@@ -55,8 +61,9 @@ impl Asset {
             .map(|&(name, _)| {
                 let material = found.remove(&name.to_lowercase());
                 let (color_map, normal_map) = material.as_ref().map(|m| assets::guess_maps(name, &m.textures)).unwrap_or_default();
+                let (packed_map, channels) = material.as_ref().map(|m| assets::guess_packed(name, &m.textures)).unwrap_or_default();
                 let visible = !assets::is_effect_layer(name, material.as_ref());
-                Slot { name: name.to_owned(), material, visible, alpha_cutout: false, color_map, normal_map }
+                Slot { name: name.to_owned(), material, visible, alpha_cutout: false, color_map, normal_map, packed_map, channels }
             })
             .collect();
         report_materials(path, &slots);
@@ -70,6 +77,8 @@ impl Asset {
                 name: s.name.clone(),
                 color: s.color_map.clone(),
                 normal: s.normal_map.clone(),
+                packed: s.packed_map.clone(),
+                channels: s.channels,
                 alpha_cutout: s.alpha_cutout,
                 hidden: !s.visible,
             })
@@ -98,7 +107,8 @@ fn report_materials(path: &Path, slots: &[Slot]) {
         // Only a missing map that leaves the part without one is worth a warning.
         for t in material.textures.iter().filter(|t| t.path.is_none()) {
             let (color, normal) = assets::is_color_or_normal(t);
-            if (color && slot.color_map.is_none()) || (normal && slot.normal_map.is_none()) {
+            let packed = assets::is_packed(t) && slot.packed_map.is_none();
+            if packed || (color && slot.color_map.is_none()) || (normal && slot.normal_map.is_none()) {
                 console::warn(format!("{name}: texture file missing for {} ({})", t.parameter, t.game_path));
             } else {
                 unused.insert(t.game_path.as_str());
@@ -133,11 +143,13 @@ fn palette(i: usize) -> [f32; 3] {
 enum Tab {
     Files,
     Viewer,
+    Settings,
 }
 
 struct App {
     tab: Tab,
     finder: Finder,
+    settings: SettingsTab,
     renderer: Arc<Mutex<Renderer>>,
     asset: Option<Asset>,
     lod: usize,
@@ -226,6 +238,7 @@ impl App {
             let o = &mut self.options;
             ui.checkbox(&mut o.wireframe, "Wireframe");
             ui.checkbox(&mut o.normal_maps, "Normal maps");
+            ui.checkbox(&mut o.packed_maps, "ORM maps");
             ui.checkbox(&mut o.cull_backfaces, "Cull backfaces");
             ui.checkbox(&mut o.grid, "Grid");
             ui.checkbox(&mut o.skeleton, "Skeleton");
@@ -284,6 +297,20 @@ impl App {
         };
         texture_picker(ui, "Color", &mut slot.color_map, slot.material.as_ref());
         texture_picker(ui, "Normal", &mut slot.normal_map, slot.material.as_ref());
+        let before = slot.packed_map.clone();
+        texture_picker(ui, "ORM / P", &mut slot.packed_map, slot.material.as_ref());
+        if slot.packed_map != before {
+            // Start from the usual layout for the newly picked name.
+            let name = slot.packed_map.as_deref().and_then(Path::file_stem).unwrap_or_default().to_string_lossy();
+            slot.channels = assets::channels_for("", &name);
+        }
+        if slot.packed_map.is_some() {
+            ui.horizontal(|ui| {
+                channel_picker(ui, "Occlusion", &mut slot.channels.occlusion);
+                channel_picker(ui, "Roughness", &mut slot.channels.roughness);
+                channel_picker(ui, "Metallic", &mut slot.channels.metallic);
+            });
+        }
         ui.checkbox(&mut slot.alpha_cutout, "Alpha cutout").on_hover_text("Hide pixels where the color texture is transparent");
 
         if let Some(material) = &slot.material {
@@ -337,6 +364,8 @@ impl App {
                     tint: palette(i),
                     color_map: slot.color_map.clone(),
                     normal_map: slot.normal_map.clone(),
+                    packed_map: slot.packed_map.clone(),
+                    channels: slot.channels,
                     alpha_cutout: slot.alpha_cutout,
                 })
             })
@@ -371,6 +400,20 @@ impl App {
             egui::Color32::from_gray(140),
         );
     }
+}
+
+fn channel_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<u8>) {
+    const NAMES: [&str; 4] = ["R", "G", "B", "A"];
+    ui.label(label);
+    egui::ComboBox::from_id_salt(label)
+        .width(30.0)
+        .selected_text(current.map_or("-", |c| NAMES[usize::from(c)]))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(current, None, "-");
+            for (i, name) in (0u8..).zip(NAMES) {
+                ui.selectable_value(current, Some(i), name);
+            }
+        });
 }
 
 fn texture_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<PathBuf>, material: Option<&Material>) {
@@ -414,6 +457,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Files, "Files");
                 ui.selectable_value(&mut self.tab, Tab::Viewer, "Viewer");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                 ui.separator();
                 ui.toggle_value(&mut self.console_open, "Console");
             });
@@ -455,6 +499,13 @@ impl eframe::App for App {
                     None => {}
                 }
             }
+            Tab::Settings => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(folder) = self.settings.show(ui) {
+                        self.finder.use_folder(folder);
+                    }
+                });
+            }
             Tab::Viewer => {
                 egui::TopBottomPanel::top("viewer_toolbar").show(ctx, |ui| self.toolbar(ui));
                 egui::SidePanel::left("side")
@@ -490,6 +541,7 @@ fn main() -> eframe::Result<()> {
             let mut app = App {
                 tab: Tab::Files,
                 finder: Finder::default(),
+                settings: SettingsTab::load(),
                 renderer: Arc::new(Mutex::new(Renderer::new(gl)?)),
                 asset: None,
                 lod: 0,
@@ -503,6 +555,9 @@ fn main() -> eframe::Result<()> {
                 blender: None,
                 blender_status: None,
             };
+            if let Some(folder) = app.settings.settings.default_folder.clone() {
+                app.finder.use_folder(folder);
+            }
             // A folder argument is scanned; a file (also "Open with") is shown.
             if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
                 if path.is_dir() {

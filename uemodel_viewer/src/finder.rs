@@ -100,6 +100,8 @@ pub struct Finder {
     scanned_count: usize,
     /// `Some` while a scan is running.
     receiver: Option<Receiver<ScanMessage>>,
+    /// Set `root` without scanning it until the list is first shown.
+    pending_scan: bool,
     status: String,
 }
 
@@ -115,6 +117,7 @@ impl Default for Finder {
             selected: None,
             scanned_count: 0,
             receiver: None,
+            pending_scan: false,
             status: "Choose a folder to begin.".to_owned(),
         }
     }
@@ -127,7 +130,14 @@ impl Finder {
         }
     }
 
+    /// List `root` the next time the tab is shown.
+    pub fn use_folder(&mut self, root: PathBuf) {
+        self.root = Some(root);
+        self.pending_scan = true;
+    }
+
     pub fn scan(&mut self, root: PathBuf) {
+        self.pending_scan = false;
         self.root = Some(root.clone());
         self.results.clear();
         self.sorted_indices.clear();
@@ -259,6 +269,17 @@ impl Finder {
     /// Draw the tab. Returns what the user asked to do with a model, if anything.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Request> {
         let mut action = None;
+        if self.pending_scan {
+            if let Some(root) = self.root.clone() {
+                if root.is_dir() {
+                    self.scan(root);
+                } else {
+                    self.pending_scan = false;
+                    self.status = format!("The default folder was not found: {}", root.display());
+                    console::warn(self.status.clone());
+                }
+            }
+        }
         // A selection the filter hides must not stay actionable.
         if self.selected_path().is_some_and(|p| !self.format.matches(&p)) {
             self.selected = None;

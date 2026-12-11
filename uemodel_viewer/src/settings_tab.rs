@@ -1,0 +1,125 @@
+//! The "Settings" tab.
+
+use crate::{
+    associate, console,
+    settings::{self, Settings},
+};
+use eframe::egui;
+use std::path::PathBuf;
+
+#[derive(Default)]
+pub struct SettingsTab {
+    pub settings: Settings,
+    /// Read when the tab is first shown, and again after a change.
+    status: Option<associate::Status>,
+    message: Option<Result<String, String>>,
+}
+
+impl SettingsTab {
+    pub fn load() -> Self {
+        Self { settings: Settings::load(), ..Default::default() }
+    }
+
+    fn set_folder(&mut self, folder: Option<PathBuf>) {
+        self.settings.default_folder = folder;
+        self.message = Some(match self.settings.save() {
+            Ok(()) => Ok("Saved.".to_owned()),
+            Err(e) => Err(format!("Could not save the settings: {e:#}")),
+        });
+        if let Some(Err(e)) = &self.message {
+            console::error(e.clone());
+        }
+    }
+
+    /// Draw the tab. Returns the default folder when the user picks a new one.
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        let mut chosen = None;
+
+        ui.heading("Default folder");
+        ui.label("The Files tab lists this folder when the app starts. Use the folder FModel exports to.");
+        let current = self.settings.default_folder.as_ref().map(|p| p.display().to_string());
+        ui.strong(current.unwrap_or_else(|| "Not set".to_owned()));
+        ui.horizontal(|ui| {
+            if ui.button("Choose folder…").clicked() {
+                chosen = rfd::FileDialog::new().pick_folder();
+            }
+            if ui.button("Use FModel's folder").on_hover_text("Read the export folder from FModel's settings").clicked() {
+                chosen = settings::fmodel_export_folder();
+                if chosen.is_none() {
+                    self.message = Some(Err("FModel's export folder was not found. Choose it by hand.".to_owned()));
+                }
+            }
+            if ui.add_enabled(self.settings.default_folder.is_some(), egui::Button::new("Clear")).clicked() {
+                self.set_folder(None);
+            }
+        });
+        if let Some(folder) = &chosen {
+            self.set_folder(Some(folder.clone()));
+        }
+
+        ui.add_space(16.0);
+        ui.heading("Open model files with this app");
+        self.associations(ui);
+
+        if let Some(message) = &self.message {
+            ui.add_space(12.0);
+            match message {
+                Ok(text) => ui.label(text),
+                Err(text) => ui.colored_label(ui.visuals().error_fg_color, text),
+            };
+        }
+        chosen
+    }
+
+    fn associations(&mut self, ui: &mut egui::Ui) {
+        if !cfg!(windows) {
+            ui.label("Only available on Windows.");
+            return;
+        }
+        ui.label(format!("Double-clicking a {} file opens it here.", associate::EXTENSIONS.join(", ")));
+        let status = self.status.get_or_insert_with(associate::status);
+        let list = |extensions: &[&str]| if extensions.is_empty() { "none".to_owned() } else { extensions.join(", ") };
+        ui.label(format!("Opening with this app now: {}", list(&status.ours)));
+        if !status.need_confirmation.is_empty() {
+            ui.label(format!(
+                "Windows keeps your earlier choice for {}. Change it in Windows Settings, or right-click a file > Open with > Choose another app.",
+                list(&status.need_confirmation)
+            ));
+        }
+        if status.moved {
+            ui.label("The app was moved or another copy is registered. Press the button again to use this one.");
+        }
+
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            if ui.button("Set as default").clicked() {
+                self.message = Some(match associate::register() {
+                    Ok(()) if associate::status().need_confirmation.is_empty() => Ok("Done.".to_owned()),
+                    Ok(()) => associate::open_windows_settings()
+                        .map(|()| "Almost done: confirm the file types in the Windows Settings window.".to_owned())
+                        .map_err(|e| format!("Could not open Windows Settings: {e}")),
+                    Err(e) => Err(format!("Could not register the file types: {e}")),
+                });
+                changed = true;
+            }
+            if ui.button("Remove").on_hover_text("Undo what \"Set as default\" added").clicked() {
+                associate::unregister();
+                self.message = Some(Ok("Removed.".to_owned()));
+                changed = true;
+            }
+            if ui.button("Windows default apps…").clicked() {
+                if let Err(e) = associate::open_windows_settings() {
+                    self.message = Some(Err(format!("Could not open Windows Settings: {e}")));
+                }
+            }
+            // The user may have changed it in Windows in the meantime.
+            changed |= ui.button("Refresh").clicked();
+        });
+        if changed {
+            self.status = None;
+            if let Some(Err(e)) = &self.message {
+                console::error(e.clone());
+            }
+        }
+    }
+}
