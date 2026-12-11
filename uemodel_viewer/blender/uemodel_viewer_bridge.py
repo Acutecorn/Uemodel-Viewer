@@ -10,7 +10,7 @@ file and enable it. Listens on this computer only (127.0.0.1).
 bl_info = {
     "name": "UEModel Viewer Bridge",
     "author": "UEModel Previewer",
-    "version": (1, 2, 0),
+    "version": (1, 3, 0),
     "blender": (4, 2, 0),
     "location": "Runs in the background",
     "description": "Import models sent from UEModel Previewer",
@@ -99,7 +99,8 @@ def _set_up_material(material, maps: dict) -> bool:
         return False
     color = _image(maps.get("color"))
     normal = _image(maps.get("normal"))
-    if color is None and normal is None:
+    packed = _image(maps.get("packed"))
+    if color is None and normal is None and packed is None:
         return False
 
     material.use_nodes = True
@@ -140,6 +141,19 @@ def _set_up_material(material, maps: dict) -> bool:
         links.new(split.outputs["Blue"], join.inputs["Blue"])
         links.new(join.outputs["Color"], normal_map.inputs["Color"])
         links.new(normal_map.outputs["Normal"], shader.inputs["Normal"])
+
+    if packed is not None:
+        packed.colorspace_settings.name = "Non-Color"
+        packed.alpha_mode = "CHANNEL_PACKED"
+        texture = node("ShaderNodeTexImage", -720, -20)
+        texture.image = packed
+        split = node("ShaderNodeSeparateColor", -420, -300)
+        links.new(texture.outputs["Color"], split.inputs["Color"])
+        outputs = [split.outputs["Red"], split.outputs["Green"], split.outputs["Blue"], texture.outputs["Alpha"]]
+        # Occlusion is left out: the Principled shader has no input for it.
+        for key, socket_name in (("roughness", "Roughness"), ("metallic", "Metallic")):
+            if maps.get(key) in (0, 1, 2, 3):
+                links.new(outputs[maps[key]], shader.inputs[socket_name])
     return True
 
 

@@ -1,6 +1,7 @@
 //! Sends a model to the "UEModel Viewer Bridge" add-on running in Blender
 //! (`blender/uemodel_viewer_bridge.py`).
 
+use crate::assets::Channels;
 use eframe::egui;
 use serde_json::{json, Map, Value};
 use std::{
@@ -19,6 +20,9 @@ pub struct MaterialMaps {
     pub name: String,
     pub color: Option<PathBuf>,
     pub normal: Option<PathBuf>,
+    /// Packed occlusion/roughness/metallic map and where each one is in it.
+    pub packed: Option<PathBuf>,
+    pub channels: Channels,
     pub alpha_cutout: bool,
     /// Hidden in the viewer: made transparent in Blender.
     pub hidden: bool,
@@ -36,6 +40,9 @@ fn request(model: &Path, materials: &[MaterialMaps]) -> Value {
             let maps = json!({
                 "color": m.color.as_deref().map(absolute),
                 "normal": m.normal.as_deref().map(absolute),
+                "packed": m.packed.as_deref().map(absolute),
+                "roughness": m.channels.roughness,
+                "metallic": m.channels.metallic,
                 "alpha_cutout": m.alpha_cutout,
                 "hidden": m.hidden,
             });
@@ -91,7 +98,7 @@ mod tests {
             stream.write_all(b"{\"ok\": true, \"message\": \"done\"}\n").unwrap();
             serde_json::from_str::<Value>(&line).unwrap()
         });
-        let materials = [MaterialMaps { name: "MI_A".into(), color: Some("a.png".into()), normal: None, alpha_cutout: true, hidden: false }];
+        let materials = [MaterialMaps { name: "MI_A".into(), color: Some("a.png".into()), normal: None, packed: None, channels: Channels::default(), alpha_cutout: true, hidden: false }];
         assert_eq!(exchange(address, &request(Path::new("a.uemodel"), &materials)).unwrap(), "done");
         let received = server.join().unwrap();
         assert!(Path::new(received["model"].as_str().unwrap()).is_absolute());

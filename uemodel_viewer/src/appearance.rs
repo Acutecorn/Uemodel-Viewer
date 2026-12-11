@@ -1,0 +1,149 @@
+//! The user's font size and colours, applied on top of egui's themes.
+
+use eframe::egui::{self, Color32, Theme};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 10.0..=22.0;
+/// The size egui's own text styles are built around.
+const EGUI_BODY_SIZE: f32 = 12.5;
+/// Below this contrast, text would be too hard to read to undo the choice.
+const MIN_CONTRAST: f32 = 2.0;
+
+pub type Rgb = [u8; 3];
+
+/// `None` keeps what the theme (light or dark, following Windows) uses.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub font_size: f32,
+    pub text: Option<Rgb>,
+    pub background: Option<Rgb>,
+    pub highlight: Option<Rgb>,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None }
+    }
+}
+
+fn color([r, g, b]: Rgb) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// Relative luminance, as used for the WCAG contrast ratio.
+fn luminance(c: Color32) -> f32 {
+    let linear = egui::Rgba::from(c);
+    0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+}
+
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Black or white, whichever reads better on `background`.
+fn readable_on(background: Color32) -> Color32 {
+    if contrast(background, Color32::WHITE) >= contrast(background, Color32::BLACK) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
+    let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
+    Color32::from_rgb(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()))
+}
+
+impl Appearance {
+    fn style(&self, theme: Theme) -> egui::Style {
+        let mut style = theme.default_style();
+
+        let size = if self.font_size.is_finite() { self.font_size.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()) } else { DEFAULT_FONT_SIZE };
+        let scale = size / EGUI_BODY_SIZE;
+        for font in style.text_styles.values_mut() {
+            font.size *= scale;
+        }
+        // Buttons and boxes grow with their text.
+        style.spacing.interact_size.y *= scale.max(1.0);
+        style.spacing.icon_width *= scale.max(1.0);
+
+        if let Some(background) = self.background.map(color) {
+            let fg = readable_on(background);
+            let mut visuals = if fg == Color32::WHITE { egui::Visuals::dark() } else { egui::Visuals::light() };
+            let shade = |amount| mix(background, fg, amount);
+            visuals.panel_fill = background;
+            visuals.window_fill = background;
+            visuals.faint_bg_color = shade(0.05);
+            visuals.extreme_bg_color = mix(background, if fg == Color32::WHITE { Color32::BLACK } else { Color32::WHITE }, 0.35);
+            let widgets = &mut visuals.widgets;
+            for (widget, amount) in [(&mut widgets.noninteractive, 0.0), (&mut widgets.inactive, 0.13), (&mut widgets.hovered, 0.2), (&mut widgets.active, 0.27), (&mut widgets.open, 0.1)] {
+                widget.bg_fill = shade(amount);
+                widget.weak_bg_fill = shade(amount);
+            }
+            widgets.noninteractive.bg_stroke.color = shade(0.2);
+            style.visuals = visuals;
+        }
+
+        if let Some(highlight) = self.highlight.map(color) {
+            style.visuals.selection.bg_fill = highlight;
+            style.visuals.selection.stroke.color = readable_on(highlight);
+            style.visuals.hyperlink_color = highlight;
+        }
+
+        if let Some(text) = self.text.map(color) {
+            if contrast(text, style.visuals.panel_fill) >= MIN_CONTRAST {
+                style.visuals.override_text_color = Some(text);
+                // Bold labels take their color from here instead.
+                style.visuals.widgets.active.fg_stroke.color = text;
+            }
+        }
+        style
+    }
+
+    pub fn apply(&self, ctx: &egui::Context) {
+        for theme in [Theme::Dark, Theme::Light] {
+            ctx.set_style_of(theme, self.style(theme));
+        }
+    }
+
+    /// Whether the chosen text colour is being ignored on this background.
+    pub fn text_is_unreadable(&self, visuals: &egui::Visuals) -> bool {
+        self.text.is_some_and(|t| contrast(color(t), visuals.panel_fill) < MIN_CONTRAST)
+    }
+
+    /// The 3D view's background: a little darker than the app's, if one is set.
+    pub fn view_background(&self) -> [f32; 3] {
+        match self.background {
+            Some(rgb) => rgb.map(|c| f32::from(c) / 255.0 * 0.85),
+            None => [0.105, 0.115, 0.13],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_text_colors_are_ignored() {
+        let same = Appearance { text: Some([40, 40, 40]), background: Some([30, 30, 30]), ..Default::default() };
+        assert_eq!(same.style(Theme::Dark).visuals.override_text_color, None);
+        let fine = Appearance { text: Some([230, 230, 120]), ..same };
+        assert!(fine.style(Theme::Dark).visuals.override_text_color.is_some());
+    }
+
+    #[test]
+    fn font_size_scales_every_text_style() {
+        let big = Appearance { font_size: 20.0, ..Default::default() }.style(Theme::Dark);
+        let normal = Appearance::default().style(Theme::Dark);
+        for (name, font) in &big.text_styles {
+            assert!(font.size > normal.text_styles[name].size);
+        }
+        // A hand-edited settings file cannot make the app unusable.
+        let huge = Appearance { font_size: 900.0, ..Default::default() }.style(Theme::Dark);
+        assert!(huge.text_styles[&egui::TextStyle::Body].size <= *FONT_SIZES.end());
+    }
+}
