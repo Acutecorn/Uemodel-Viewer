@@ -4,6 +4,7 @@
 mod appearance;
 mod assets;
 mod associate;
+mod bonenames;
 mod bridge;
 mod console;
 mod finder;
@@ -16,6 +17,7 @@ mod uemodel;
 mod viewport;
 
 use assets::{Channels, Material};
+use bonenames::BoneNaming;
 use eframe::{egui, egui_glow};
 use finder::{Finder, Request};
 use settings_tab::SettingsTab;
@@ -187,7 +189,7 @@ impl Stage {
         skeleton::merge(&list)
     }
 
-    fn draw(&mut self, ui: &mut egui::Ui, rect: egui::Rect, response: &egui::Response, options: Options) {
+    fn draw(&mut self, ui: &mut egui::Ui, rect: egui::Rect, response: &egui::Response, options: Options, names: Option<&BoneNaming>) {
         let shown: Vec<&Part> = self.parts.iter().filter(|p| p.visible).collect();
         let aspect = rect.width() / rect.height().max(1.0);
         let f_key = ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::F) && i.modifiers.is_none());
@@ -252,6 +254,48 @@ impl Stage {
             renderer.paint(gl, &camera, aspect, options, &sections);
         });
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(callback) });
+        if let Some(naming) = names {
+            self.bone_labels(ui, rect, aspect, naming);
+        }
+    }
+
+    /// Bone names drawn over the 3D view. A bone two parts share is named once.
+    fn bone_labels(&self, ui: &egui::Ui, rect: egui::Rect, aspect: f32, naming: &BoneNaming) {
+        let matrix = self.camera.view_projection(aspect);
+        let painter = ui.painter().with_clip_rect(rect);
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let color = ui.visuals().text_color();
+        let backing = ui.visuals().extreme_bg_color.gamma_multiply(0.8);
+        let mut done = std::collections::HashSet::new();
+        let mut placed: Vec<egui::Rect> = Vec::new();
+        for part in self.parts.iter().filter(|p| p.visible) {
+            let points = viewport::bone_points(&part.model);
+            for (bone, point) in part.model.bones.iter().zip(points) {
+                if !done.insert(bone.name.as_str()) {
+                    continue;
+                }
+                let clip = matrix * point.extend(1.0);
+                if clip.w <= 0.0 {
+                    continue;
+                }
+                let ndc = clip.truncate() / clip.w;
+                if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 {
+                    continue;
+                }
+                let at = egui::pos2(rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(), rect.top() + (0.5 - ndc.y * 0.5) * rect.height());
+                let text = naming.shown(&bone.name);
+                let galley = painter.layout_no_wrap(text.into_owned(), font.clone(), color);
+                let label = egui::Rect::from_min_size(at + egui::vec2(4.0, -galley.size().y * 0.5), galley.size());
+                // Labels that would land on another are left out; zoom in for them.
+                if placed.iter().any(|r: &egui::Rect| r.intersects(label.expand(2.0))) {
+                    continue;
+                }
+                placed.push(label);
+                painter.circle_filled(at, 2.0, color);
+                painter.rect_filled(label.expand(1.0), 2.0, backing);
+                painter.galley(label.min, galley, color);
+            }
+        }
     }
 }
 
@@ -308,6 +352,7 @@ struct App {
     /// The part shown in the side panel.
     current: usize,
     merge_skeletons: bool,
+    show_bone_names: bool,
     options: Options,
     console_open: bool,
     /// `Some` while Blender is importing.
@@ -370,7 +415,8 @@ impl App {
             }
         }
         let request: Vec<bridge::Part> = parts.iter().map(|p| p.for_blender()).collect();
-        self.blender = Some(bridge::send(ctx.clone(), &request, merge_now));
+        let naming = &self.settings.settings.bones;
+        self.blender = Some(bridge::send(ctx.clone(), &request, merge_now, naming.enabled.then_some(naming)));
         self.blender_status = Some(Ok("Sending to Blender…".to_owned()));
     }
 
@@ -433,6 +479,15 @@ impl App {
             ui.checkbox(&mut o.cull_backfaces, "Cull backfaces");
             ui.checkbox(&mut o.grid, "Grid");
             ui.checkbox(&mut o.skeleton, "Skeleton");
+            ui.checkbox(&mut self.show_bone_names, "Bone names");
+            let on = self.settings.settings.bones.enabled;
+            let mut rename = on;
+            let hover = "Rename Bip001-L-… / Bip001-R-… bones to …​.L / …​.R, in the names shown here and in Blender. The prefixes are in Settings.";
+            ui.checkbox(&mut rename, "Rename for mirroring (.L/.R)").on_hover_text(hover);
+            if rename != on {
+                self.settings.settings.bones.enabled = rename;
+                self.settings.save();
+            }
             if ui.button("Reset view (F)").clicked() {
                 self.scene.fit_requested = true;
             }
@@ -547,6 +602,10 @@ impl App {
         }
 
         self.scene.mesh_dirty |= lod_changed;
+        if self.settings.settings.bones.enabled {
+            let count = self.settings.settings.bones.count(asset.model.bones.iter().map(|b| b.name.as_str()));
+            ui.small(format!("{count} bone(s) will be renamed for mirroring."));
+        }
         let Some(slot) = asset.slots.get_mut(asset.selected) else { return };
         ui.separator();
         ui.strong(&slot.name);
@@ -599,7 +658,7 @@ impl App {
                     hint(ui, rect, "Select a model to preview it");
                 } else {
                     let options = self.view_options();
-                    self.beside.draw(ui, rect, &response, options);
+                    self.beside.draw(ui, rect, &response, options, None);
                 }
             }
         }
@@ -617,7 +676,8 @@ impl App {
             return;
         }
         let options = self.view_options();
-        self.scene.draw(ui, rect, &response, options);
+        let naming = self.settings.settings.bones.clone();
+        self.scene.draw(ui, rect, &response, options, self.show_bone_names.then_some(&naming));
         if self.scene.parts.iter().all(|p| !p.visible) {
             hint(ui, rect, "All parts are hidden");
         }
@@ -803,6 +863,7 @@ fn main() -> eframe::Result<()> {
                 beside: Stage::new(gl)?,
                 current: 0,
                 merge_skeletons: false,
+                show_bone_names: false,
                 options: Options::default(),
                 console_open: false,
                 blender: None,

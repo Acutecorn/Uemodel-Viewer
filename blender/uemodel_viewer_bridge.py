@@ -10,7 +10,7 @@ file and enable it. Listens on this computer only (127.0.0.1).
 bl_info = {
     "name": "UEModel Viewer Bridge",
     "author": "UEModel Previewer",
-    "version": (1, 4, 0),
+    "version": (1, 5, 0),
     "blender": (4, 2, 0),
     "location": "Runs in the background",
     "description": "Import models sent from UEModel Previewer",
@@ -253,6 +253,32 @@ def _merge_armatures(armatures: list) -> int:
     return len(base.data.bones)
 
 
+def _rename_bones(armatures: list, rule: dict) -> tuple[int, int]:
+    """Bip001-L-Hand -> Hand.L, so that Blender can mirror. Returns (renamed, skipped)."""
+    left, right = str(rule.get("left", "")), str(rule.get("right", ""))
+    renamed = skipped = 0
+    for armature in armatures:
+        names = {bone.name for bone in armature.data.bones}
+        for bone in list(armature.data.bones):
+            old = bone.name
+            new = None
+            for prefix, suffix in ((left, ".L"), (right, ".R")):
+                if prefix and old.startswith(prefix) and len(old) > len(prefix):
+                    new = old[len(prefix):] + suffix
+                    break
+            if new is None:
+                continue
+            if new in names:
+                # Blender would call it "Hand.L.001", which mirrors nothing.
+                skipped += 1
+                continue
+            bone.name = new  # vertex groups follow the bone
+            names.discard(old)
+            names.add(new)
+            renamed += 1
+    return renamed, skipped
+
+
 def _import(request: dict) -> str:
     parts = request.get("parts") or [request]
     models = [_check_model(part) for part in parts]
@@ -274,6 +300,13 @@ def _import(request: dict) -> str:
     if request.get("merge_skeletons") and len(armatures) > 1:
         bones = _merge_armatures(armatures)
         message += f" Skeletons merged ({bones} bones)."
+        armatures = armatures[:1]  # the others were joined into it
+    rule = request.get("rename_bones")
+    if rule:
+        renamed, skipped = _rename_bones(armatures, rule)
+        message += f" {renamed} bone(s) renamed for mirroring."
+        if skipped:
+            message += f" {skipped} left alone because the new name was taken."
     return message
 
 

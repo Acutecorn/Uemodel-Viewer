@@ -14,6 +14,7 @@ pub struct Settings {
     /// Folder the Files tab lists when the app starts.
     pub default_folder: Option<PathBuf>,
     pub appearance: Appearance,
+    pub bones: crate::bonenames::BoneNaming,
 }
 
 /// `%APPDATA%` on Windows, `~/.config` elsewhere.

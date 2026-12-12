@@ -57,6 +57,24 @@ fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
     Color32::from_rgb(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()))
 }
 
+/// Buttons and boxes get an outline and a fill that set them apart from the
+/// background, and react when the mouse is over them.
+fn pop_out(visuals: &mut egui::Visuals) {
+    let background = visuals.panel_fill;
+    let fg = if visuals.dark_mode { Color32::WHITE } else { Color32::BLACK };
+    let widgets = &mut visuals.widgets;
+    let rounding = egui::CornerRadius::same(5);
+    for (widget, fill, line) in [(&mut widgets.inactive, 0.14, 0.4), (&mut widgets.hovered, 0.26, 0.75), (&mut widgets.active, 0.34, 0.9)] {
+        widget.weak_bg_fill = mix(background, fg, fill);
+        widget.bg_fill = mix(background, fg, fill);
+        widget.bg_stroke = egui::Stroke::new(1.0_f32, mix(background, fg, line));
+        widget.corner_radius = rounding;
+    }
+    widgets.hovered.expansion = 1.0;
+    // Text boxes are sunk below the surface, with the same outline.
+    visuals.extreme_bg_color = mix(background, if visuals.dark_mode { Color32::BLACK } else { Color32::WHITE }, 0.6);
+}
+
 impl Appearance {
     fn style(&self, theme: Theme) -> egui::Style {
         let mut style = theme.default_style();
@@ -86,6 +104,8 @@ impl Appearance {
             widgets.noninteractive.bg_stroke.color = shade(0.2);
             style.visuals = visuals;
         }
+
+        pop_out(&mut style.visuals);
 
         if let Some(highlight) = self.highlight.map(color) {
             style.visuals.selection.bg_fill = highlight;

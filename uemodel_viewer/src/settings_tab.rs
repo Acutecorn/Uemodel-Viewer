@@ -28,7 +28,7 @@ impl SettingsTab {
         self.save();
     }
 
-    fn save(&mut self) {
+    pub fn save(&mut self) {
         self.message = Some(match self.settings.save() {
             Ok(()) => Ok("Saved.".to_owned()),
             Err(e) => Err(format!("Could not save the settings: {e:#}")),
@@ -67,6 +67,10 @@ impl SettingsTab {
         ui.add_space(16.0);
         ui.heading("Appearance");
         self.appearance(ui);
+
+        ui.add_space(16.0);
+        ui.heading("Bone names for mirroring");
+        self.bone_naming(ui);
 
         ui.add_space(16.0);
         ui.heading("Open model files with this app");
@@ -115,6 +119,32 @@ impl SettingsTab {
             self.unsaved = true;
         }
         if self.unsaved && !ui.input(|i| i.pointer.any_down()) {
+            self.unsaved = false;
+            self.save();
+        }
+    }
+
+    fn bone_naming(&mut self, ui: &mut egui::Ui) {
+        ui.label("Bones that start with one of these are renamed the way Blender wants for mirroring: Bip001-L-Hand becomes Hand.L, and Bip001-R-Hand becomes Hand.R.");
+        let before = self.settings.bones.clone();
+        let naming = &mut self.settings.bones;
+        ui.checkbox(&mut naming.enabled, "Rename bones (also switched in the Viewer toolbar)");
+        egui::Grid::new("bone_naming").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("Left prefix");
+            ui.add(egui::TextEdit::singleline(&mut naming.left_prefix).margin(egui::vec2(6.0, 4.0)));
+            ui.end_row();
+            ui.label("Right prefix");
+            ui.add(egui::TextEdit::singleline(&mut naming.right_prefix).margin(egui::vec2(6.0, 4.0)));
+            ui.end_row();
+        });
+        if ui.button("Reset prefixes").clicked() {
+            let enabled = naming.enabled;
+            *naming = crate::bonenames::BoneNaming { enabled, ..Default::default() };
+        }
+        if self.settings.bones != before {
+            self.unsaved = true;
+        }
+        if self.unsaved && !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none()) {
             self.unsaved = false;
             self.save();
         }

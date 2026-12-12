@@ -82,7 +82,7 @@ impl Camera {
         self.target + self.rotation() * Vec3::new(0.0, 0.0, self.distance)
     }
 
-    fn view_projection(&self, aspect: f32) -> Mat4 {
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
         let near = (self.distance - self.radius * 3.0).max(self.radius * 0.005);
         let far = self.distance + self.radius * 12.0;
         let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -self.distance))
@@ -550,10 +550,27 @@ fn grid_lines(min: Vec3, max: Vec3) -> Vec<Vertex> {
 }
 
 /// One line from each bone to its parent, in the reference pose.
+/// Where each bone is, in the viewer's coordinates.
+pub fn bone_points(model: &Model) -> Vec<Vec3> {
+    bone_world(model).into_iter().map(|(p, ..)| to_view(p.to_array())).collect()
+}
+
 fn skeleton_lines(model: &Model) -> Vec<Vertex> {
+    let world = bone_world(model);
+    let mut out = Vec::new();
+    for (bone, current) in model.bones.iter().zip(&world) {
+        let parent = usize::try_from(bone.parent).ok().and_then(|p| world.get(p));
+        if let Some((pp, ..)) = parent {
+            out.push(line_vertex(to_view(pp.to_array())));
+            out.push(line_vertex(to_view(current.0.to_array())));
+        }
+    }
+    out
+}
+
+fn bone_world(model: &Model) -> Vec<(Vec3, Quat, Vec3)> {
     // Position, rotation and scale of each bone in model space.
     let mut world: Vec<(Vec3, Quat, Vec3)> = Vec::with_capacity(model.bones.len());
-    let mut out = Vec::new();
     for bone in &model.bones {
         let position = Vec3::from(bone.position);
         let [x, y, z, w] = bone.rotation;
@@ -564,13 +581,9 @@ fn skeleton_lines(model: &Model) -> Vec<Vertex> {
             Some((pp, pr, ps)) => (pp + pr * (ps * position), pr * rotation, ps * Vec3::from(bone.scale)),
             None => (position, rotation, Vec3::from(bone.scale)),
         };
-        if let Some((pp, ..)) = parent {
-            out.push(line_vertex(to_view(pp.to_array())));
-            out.push(line_vertex(to_view(current.0.to_array())));
-        }
         world.push(current);
     }
-    out
+    world
 }
 
 fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>) -> Option<Buffer> {

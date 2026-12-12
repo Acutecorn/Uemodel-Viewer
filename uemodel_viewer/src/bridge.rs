@@ -1,6 +1,7 @@
 //! Sends a model to the "UEModel Viewer Bridge" add-on running in Blender
 //! (`blender/uemodel_viewer_bridge.py`).
 
+use crate::bonenames::BoneNaming;
 use crate::assets::Channels;
 use eframe::egui;
 use serde_json::{json, Map, Value};
@@ -60,7 +61,7 @@ fn part_value(part: &Part) -> Value {
 }
 
 /// A single model keeps the form that older add-ons understand.
-fn request(parts: &[Part], merge_skeletons: bool) -> Value {
+fn request(parts: &[Part], merge_skeletons: bool, naming: Option<&BoneNaming>) -> Value {
     let mut request = match parts {
         [part] => part_value(part),
         _ => json!({
@@ -68,6 +69,9 @@ fn request(parts: &[Part], merge_skeletons: bool) -> Value {
             "merge_skeletons": merge_skeletons,
         }),
     };
+    if let Some(naming) = naming {
+        request["rename_bones"] = json!({ "left": naming.left_prefix, "right": naming.right_prefix });
+    }
     request["app"] = "uemodel-viewer".into();
     request
 }
@@ -92,8 +96,8 @@ fn exchange(address: SocketAddr, request: &Value, wait: Duration) -> Result<Stri
 }
 
 /// Send without blocking the UI. The result arrives on the returned channel.
-pub fn send(ctx: egui::Context, parts: &[Part], merge_skeletons: bool) -> Receiver<Result<String, String>> {
-    let request = request(parts, merge_skeletons);
+pub fn send(ctx: egui::Context, parts: &[Part], merge_skeletons: bool, naming: Option<&BoneNaming>) -> Receiver<Result<String, String>> {
+    let request = request(parts, merge_skeletons, naming);
     let several = parts.len() > 1;
     // Large models take a while to import.
     let wait = Duration::from_secs(180) * parts.len().max(1) as u32;
@@ -130,7 +134,7 @@ mod tests {
         });
         let materials = [MaterialMaps { name: "MI_A".into(), color: Some("a.png".into()), normal: None, packed: None, channels: Channels::default(), alpha_cutout: true, hidden: false }];
         let parts = [Part { model: "a.uemodel".into(), materials: materials.into() }];
-        assert_eq!(exchange(address, &request(&parts, false), Duration::from_secs(5)).unwrap(), "done");
+        assert_eq!(exchange(address, &request(&parts, false, None), Duration::from_secs(5)).unwrap(), "done");
         let received = server.join().unwrap();
         assert!(Path::new(received["model"].as_str().unwrap()).is_absolute());
         assert!(received["materials"]["MI_A"]["normal"].is_null());
@@ -140,7 +144,7 @@ mod tests {
     #[test]
     fn several_parts_are_listed_in_one_request() {
         let part = |model: &str| Part { model: model.into(), materials: Vec::new() };
-        let value = request(&[part("a.uemodel"), part("b.pskx")], true);
+        let value = request(&[part("a.uemodel"), part("b.pskx")], true, None);
         assert_eq!(value["parts"].as_array().unwrap().len(), 2);
         assert_eq!(value["merge_skeletons"], true);
         assert!(value["model"].is_null());

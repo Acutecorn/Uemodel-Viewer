@@ -389,7 +389,7 @@ impl Finder {
             None => self.tags(index).join(", "),
         };
         ui.label("Tags:");
-        let response = ui.add(egui::TextEdit::singleline(&mut text).hint_text("comma, separated").desired_width(220.0));
+        let response = ui.add(egui::TextEdit::singleline(&mut text).hint_text("type tags, separated by commas").desired_width(260.0).margin(egui::vec2(8.0, 5.0)));
         if response.changed() {
             self.tag_edit = key.map(|k| (k, text));
         }
@@ -495,7 +495,7 @@ impl Finder {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Search:");
-                let search = egui::TextEdit::singleline(&mut self.query).id(search_id).hint_text("name, folder or tag  (Ctrl+F)").desired_width(260.0);
+                let search = egui::TextEdit::singleline(&mut self.query).id(search_id).hint_text("name, folder or tag  (Ctrl+F)").desired_width(280.0).margin(egui::vec2(8.0, 5.0));
                 ui.add(search);
                 if ui.add_enabled(!self.query.is_empty(), egui::Button::new("✖")).on_hover_text("Clear the search").clicked() {
                     self.query.clear();
@@ -603,6 +603,7 @@ impl Finder {
             }
             table
                 .header(row_height + 2.0, |mut header| {
+                    // The whole cell is the button, not just its text.
                     let mut sortable = |header: &mut egui_extras::TableRow<'_, '_>, column, label: &str| {
                         header.col(|ui| {
                             let arrow = match (self.sort_column == column, self.sort_ascending) {
@@ -610,7 +611,14 @@ impl Finder {
                                 (true, true) => " ⏶",
                                 (true, false) => " ⏷",
                             };
-                            if ui.button(format!("{label}{arrow}")).clicked() {
+                            let size = egui::vec2(ui.available_width(), ui.available_height().max(row_height));
+                            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+                            let visuals = ui.style().interact(&response);
+                            let rect = rect.shrink2(egui::vec2(1.0, 2.0));
+                            ui.painter().rect(rect, visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+                            let font = egui::TextStyle::Button.resolve(ui.style());
+                            ui.painter().with_clip_rect(rect).text(rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("{label}{arrow}"), font, visuals.text_color());
+                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 clicked_sort = Some(column);
                             }
                         });
