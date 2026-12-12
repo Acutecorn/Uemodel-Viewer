@@ -1,6 +1,7 @@
 //! Sends a model to the "UEModel Viewer Bridge" add-on running in Blender
 //! (`blender/uemodel_viewer_bridge.py`).
 
+use crate::bonenames::BoneNaming;
 use crate::assets::Channels;
 use eframe::egui;
 use serde_json::{json, Map, Value};
@@ -33,8 +34,15 @@ fn absolute(path: &Path) -> String {
     std::path::absolute(path).unwrap_or_else(|_| path.to_owned()).to_string_lossy().into_owned()
 }
 
-fn request(model: &Path, materials: &[MaterialMaps]) -> Value {
-    let materials: Map<String, Value> = materials
+/// One model file and the textures to give it.
+pub struct Part {
+    pub model: PathBuf,
+    pub materials: Vec<MaterialMaps>,
+}
+
+fn part_value(part: &Part) -> Value {
+    let materials: Map<String, Value> = part
+        .materials
         .iter()
         .map(|m| {
             let maps = json!({
@@ -49,16 +57,32 @@ fn request(model: &Path, materials: &[MaterialMaps]) -> Value {
             (m.name.clone(), maps)
         })
         .collect();
-    json!({ "app": "uemodel-viewer", "model": absolute(model), "materials": materials })
+    json!({ "model": absolute(&part.model), "materials": materials })
 }
 
-fn exchange(address: SocketAddr, request: &Value) -> Result<String, String> {
+/// A single model keeps the form that older add-ons understand.
+fn request(parts: &[Part], merge_skeletons: bool, naming: Option<&BoneNaming>) -> Value {
+    let mut request = match parts {
+        [part] => part_value(part),
+        _ => json!({
+            "parts": parts.iter().map(part_value).collect::<Vec<_>>(),
+            "merge_skeletons": merge_skeletons,
+        }),
+    };
+    if let Some(naming) = naming {
+        request["rename_bones"] = json!({ "left": naming.left_prefix, "right": naming.right_prefix });
+    }
+    request["app"] = "uemodel-viewer".into();
+    request
+}
+
+fn exchange(address: SocketAddr, request: &Value, wait: Duration) -> Result<String, String> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).map_err(|_| {
         "Blender is not listening. Open Blender and enable the \"UEModel Viewer Bridge\" add-on.".to_owned()
     })?;
     let lost = |e: std::io::Error| format!("Lost the connection to Blender: {e}");
     // Large models take a while to import.
-    stream.set_read_timeout(Some(Duration::from_secs(180))).map_err(lost)?;
+    stream.set_read_timeout(Some(wait)).map_err(lost)?;
     stream.write_all(format!("{request}\n").as_bytes()).map_err(lost)?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).map_err(lost)?;
@@ -72,11 +96,21 @@ fn exchange(address: SocketAddr, request: &Value) -> Result<String, String> {
 }
 
 /// Send without blocking the UI. The result arrives on the returned channel.
-pub fn send(ctx: egui::Context, model: &Path, materials: &[MaterialMaps]) -> Receiver<Result<String, String>> {
-    let request = request(model, materials);
+pub fn send(ctx: egui::Context, parts: &[Part], merge_skeletons: bool, naming: Option<&BoneNaming>) -> Receiver<Result<String, String>> {
+    let request = request(parts, merge_skeletons, naming);
+    let several = parts.len() > 1;
+    // Large models take a while to import.
+    let wait = Duration::from_secs(180) * parts.len().max(1) as u32;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sender.send(exchange(SocketAddr::from(([127, 0, 0, 1], PORT)), &request));
+        let mut result = exchange(SocketAddr::from(([127, 0, 0, 1], PORT)), &request, wait);
+        // An add-on from before parts finds no model in the request.
+        if let Err(message) = &mut result {
+            if several && message.ends_with("model file not found: .") {
+                *message = "The Blender add-on is too old to take several parts. Install the new uemodel_viewer_bridge.py.".to_owned();
+            }
+        }
+        let _ = sender.send(result);
         ctx.request_repaint();
     });
     receiver
@@ -99,10 +133,20 @@ mod tests {
             serde_json::from_str::<Value>(&line).unwrap()
         });
         let materials = [MaterialMaps { name: "MI_A".into(), color: Some("a.png".into()), normal: None, packed: None, channels: Channels::default(), alpha_cutout: true, hidden: false }];
-        assert_eq!(exchange(address, &request(Path::new("a.uemodel"), &materials)).unwrap(), "done");
+        let parts = [Part { model: "a.uemodel".into(), materials: materials.into() }];
+        assert_eq!(exchange(address, &request(&parts, false, None), Duration::from_secs(5)).unwrap(), "done");
         let received = server.join().unwrap();
         assert!(Path::new(received["model"].as_str().unwrap()).is_absolute());
         assert!(received["materials"]["MI_A"]["normal"].is_null());
         assert_eq!(received["materials"]["MI_A"]["alpha_cutout"], true);
+    }
+
+    #[test]
+    fn several_parts_are_listed_in_one_request() {
+        let part = |model: &str| Part { model: model.into(), materials: Vec::new() };
+        let value = request(&[part("a.uemodel"), part("b.pskx")], true, None);
+        assert_eq!(value["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(value["merge_skeletons"], true);
+        assert!(value["model"].is_null());
     }
 }

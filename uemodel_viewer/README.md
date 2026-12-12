@@ -1,7 +1,6 @@
 # UEModel Previewer
 
-Rust desktop file finder and 3D viewer for `.uemodel` ([UEFormat](https://github.com/h4lfheart/UEFormat))
-and ActorX `.pskx` / `.psk` files.
+Rust desktop file finder and 3D viewer for `.uemodel` files ([UEFormat](https://github.com/h4lfheart/UEFormat)).
 
 ## Why I made this
 
@@ -23,8 +22,7 @@ You can also drop a `.uemodel` on the window, or use "Open with" in Explorer.
 
 ## Files tab
 
-Choose a folder to list the models under it. The **Format** menu switches between
-`.uemodel` (default), `.pskx`/`.psk` and both. Double click a file to open it
+Choose a folder to list every `.uemodel` under it. Double click a file to open it
 in the viewer. Right click for Open, Open file location and Copy path.
 
 ## Viewer controls
@@ -43,17 +41,11 @@ in the viewer. Right click for Open, Open file location and Copy path.
 - Normal maps, wireframe, backface culling, floor grid, reference-pose skeleton
 - Color/normal textures picked from the material JSON, overridable by hand
 
-## Console
-
-The **Console** button shows what was loaded, missing materials or textures, and
-errors. It opens by itself when something fails, and **Copy all** copies the log.
-
 ## Send to Blender
 
 Imports the selected model into the Blender window you already have open, with the
 color and normal textures connected. Needs Blender 4.2 or newer (tested with 4.5)
-and the [UEFormat](https://github.com/h4lfheart/UEFormat) add-on for `.uemodel`. For `.pskx`/`.psk`
-it needs [io_scene_psk_psa](https://github.com/DarklightGames/io_scene_psk_psa) (use 8.2.x with Blender 4.5).
+and the [UEFormat](https://github.com/h4lfheart/UEFormat) add-on.
 
 1. In Blender: Edit > Preferences > Add-ons > Install from Disk, and pick
    `blender/uemodel_viewer_bridge.py`. Enable it.
@@ -67,9 +59,7 @@ Materials that already exist in the scene are not changed.
 - `.../SKIN/F/056/model.uemodel` -> `.../SKIN/F/Material/056/*.json`
 - `.../CH_P_EVE_31/model.uemodel` -> `.../CH_P_EVE_31/Materials/*.json`
 
-JSON files can sit directly in the material folder or in a subfolder of it. A
-subfolder named in the model wins (`Materials/Lobby` for `SK_x_Lobby`). Glow
-shells and eye overlays start hidden; tick them in the material list to show them. A JSON
+JSON files can sit directly in the material folder or in a subfolder of it. A JSON
 is matched to the mesh by its `Name` field, or by its file name if it has none.
 Textures are looked up using the game path stored in the JSON, then in `Texture/`
 or `Textures/` next to the JSON, one level above it, or next to the model.
@@ -84,8 +74,6 @@ or `Textures/` next to the JSON, one level above it, or next to the model.
 
 - [UEFormat](https://github.com/h4lfheart/UEFormat) by h4lfheart (GPL-3.0): the `.uemodel`
   format. `src/uemodel.rs` was written from its format documentation and Blender importer.
-- [io_scene_psk_psa](https://github.com/DarklightGames/io_scene_psk_psa) by DarklightGames (GPL-3.0):
-  reference for the ActorX coordinate and bone conventions in `src/psk.rs`.
 - Christian Schüler, "Normal Mapping Without Precomputed Tangents": the method used in the
   normal map shader.
 - [egui/eframe](https://github.com/emilk/egui) and the other crates listed in `Cargo.toml`.

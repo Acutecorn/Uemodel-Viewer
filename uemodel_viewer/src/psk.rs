@@ -148,7 +148,10 @@ fn read_bone(index: usize, r: &[u8]) -> Bone {
     if index > 0 {
         q = q.conjugate();
     }
+    let name = &r[..64];
+    let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(64)];
     Bone {
+        name: String::from_utf8_lossy(name).trim_end().to_owned(),
         // The root names itself as parent.
         parent: if index == 0 { -1 } else { u32_at(r, 72) as i32 },
         position: mirror(vec3_at(r, 92)),

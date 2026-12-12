@@ -3,7 +3,7 @@
 use crate::{
     assets::Channels,
     console,
-    uemodel::{Lod, Model},
+    uemodel::Model,
 };
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Quat, Vec3};
@@ -36,11 +36,11 @@ impl Default for Camera {
 }
 
 impl Camera {
-    /// Frame the whole mesh, looking from the front.
-    pub fn fit(lod: &Lod, aspect: f32) -> Self {
+    /// Frame all the points, looking from the front.
+    pub fn fit<'a>(points: impl Iterator<Item = &'a [f32; 3]>, aspect: f32) -> Self {
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
-        for &p in &lod.positions {
+        for &p in points {
             min = min.min(to_view(p));
             max = max.max(to_view(p));
         }
@@ -82,7 +82,7 @@ impl Camera {
         self.target + self.rotation() * Vec3::new(0.0, 0.0, self.distance)
     }
 
-    fn view_projection(&self, aspect: f32) -> Mat4 {
+    pub fn view_projection(&self, aspect: f32) -> Mat4 {
         let near = (self.distance - self.radius * 3.0).max(self.radius * 0.005);
         let far = self.distance + self.radius * 12.0;
         let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -self.distance))
@@ -342,19 +342,26 @@ impl Renderer {
         Ok(Self { program, mesh: None, grid: None, skeleton: None, textures: HashMap::new() })
     }
 
-    /// Replace the uploaded geometry with one LOD of `model`.
-    pub fn set_mesh(&mut self, gl: &glow::Context, model: &Model, lod_index: usize) {
-        let lod = &model.lods[lod_index];
-        let colors = lod.colors.first().map(|c| &c.1);
-        let uvs = lod.uvs.first();
-        let vertices: Vec<Vertex> = (0..lod.positions.len())
-            .map(|i| Vertex {
+    /// Replace the uploaded geometry with one LOD of each model. Their indices
+    /// follow each other in the order given.
+    pub fn set_mesh(&mut self, gl: &glow::Context, meshes: &[(&Model, usize)]) {
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut bones = Vec::new();
+        for &(model, lod_index) in meshes {
+            let lod = &model.lods[lod_index];
+            let colors = lod.colors.first().map(|c| &c.1);
+            let uvs = lod.uvs.first();
+            let base = vertices.len() as u32;
+            vertices.extend((0..lod.positions.len()).map(|i| Vertex {
                 position: to_view(lod.positions[i]).to_array(),
                 normal: to_view(lod.normals[i]).to_array(),
                 uv: uvs.map_or([0.0; 2], |u| u[i]),
                 color: colors.map_or([255; 4], |c| c[i]),
-            })
-            .collect();
+            }));
+            indices.extend(lod.indices.iter().map(|&i| base + i));
+            bones.extend(skeleton_lines(model));
+        }
 
         let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for v in &vertices {
@@ -365,9 +372,11 @@ impl Renderer {
         for old in [self.mesh.take(), self.grid.take(), self.skeleton.take()].into_iter().flatten() {
             delete_buffer(gl, old);
         }
-        self.mesh = upload(gl, &vertices, Some(&lod.indices));
+        if vertices.is_empty() {
+            return;
+        }
+        self.mesh = upload(gl, &vertices, Some(&indices));
         self.grid = upload(gl, &grid_lines(min, max), None);
-        let bones = skeleton_lines(model);
         if !bones.is_empty() {
             self.skeleton = upload(gl, &bones, None);
         }
@@ -406,7 +415,6 @@ impl Renderer {
                 (color, normal, packed)
             })
             .collect();
-        let Some(mesh) = &self.mesh else { return };
         let matrix = camera.view_projection(aspect);
 
         // SAFETY: all objects belong to this context, and index ranges were
@@ -421,6 +429,12 @@ impl Renderer {
             gl.depth_func(glow::LEQUAL);
             gl.disable(glow::BLEND);
 
+            // With every part hidden there is only the background.
+            let Some(mesh) = &self.mesh else {
+                gl.enable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                return;
+            };
             gl.use_program(Some(self.program));
             let at = |name| gl.get_uniform_location(self.program, name);
             gl.uniform_matrix_4_f32_slice(at("u_view_projection").as_ref(), false, &matrix.to_cols_array());
@@ -536,10 +550,27 @@ fn grid_lines(min: Vec3, max: Vec3) -> Vec<Vertex> {
 }
 
 /// One line from each bone to its parent, in the reference pose.
+/// Where each bone is, in the viewer's coordinates.
+pub fn bone_points(model: &Model) -> Vec<Vec3> {
+    bone_world(model).into_iter().map(|(p, ..)| to_view(p.to_array())).collect()
+}
+
 fn skeleton_lines(model: &Model) -> Vec<Vertex> {
+    let world = bone_world(model);
+    let mut out = Vec::new();
+    for (bone, current) in model.bones.iter().zip(&world) {
+        let parent = usize::try_from(bone.parent).ok().and_then(|p| world.get(p));
+        if let Some((pp, ..)) = parent {
+            out.push(line_vertex(to_view(pp.to_array())));
+            out.push(line_vertex(to_view(current.0.to_array())));
+        }
+    }
+    out
+}
+
+fn bone_world(model: &Model) -> Vec<(Vec3, Quat, Vec3)> {
     // Position, rotation and scale of each bone in model space.
     let mut world: Vec<(Vec3, Quat, Vec3)> = Vec::with_capacity(model.bones.len());
-    let mut out = Vec::new();
     for bone in &model.bones {
         let position = Vec3::from(bone.position);
         let [x, y, z, w] = bone.rotation;
@@ -550,13 +581,9 @@ fn skeleton_lines(model: &Model) -> Vec<Vertex> {
             Some((pp, pr, ps)) => (pp + pr * (ps * position), pr * rotation, ps * Vec3::from(bone.scale)),
             None => (position, rotation, Vec3::from(bone.scale)),
         };
-        if let Some((pp, ..)) = parent {
-            out.push(line_vertex(to_view(pp.to_array())));
-            out.push(line_vertex(to_view(current.0.to_array())));
-        }
         world.push(current);
     }
-    out
+    world
 }
 
 fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>) -> Option<Buffer> {

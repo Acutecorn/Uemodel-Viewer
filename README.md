@@ -1,18 +1,17 @@
 # UEModel Previewer
 
-App made in Rust, file finder and 3D viewer for `.uemodel` ([UEFormat](https://github.com/h4lfheart/UEFormat))
-and ActorX `.pskx` / `.psk` files.
+# Disclaimer: This app was made using Claude
 
-## Why I made this
 
-I basically made this tool after I started extracting way too many meshes, and it became quite
-tedious to find the one I wanted. Opening Blender and importing them one by one just to see each
-mesh, or having to go through all the folders in FModel again, was too time-consuming.
+I basically made this tool after I started extracting way too many meshes, and it became quite tedious to find the one I wanted. Opening Blender and importing them one by one just to see each mesh, or having to go through all the folders in FModel again, was too time-consuming.
 
-This tool lets you find all the `.uemodel` files in a specific folder and preview them. It loads
-the textures for each mesh using the material JSON that is usually extracted alongside it.
+This tool lets you find all the .uemodel files in a specific folder and preview them. It loads the textures for each mesh using the material JSON that is usually extracted alongside it.
 
-Download the latest version on the releases section or build the app.
+![3D viewer](uemodel_viewer/previews/3dviewer.png)
+
+![File finder](uemodel_viewer/previews/filestab.png)
+
+Rust desktop viewer for `.uemodel` files ([UEFormat](https://github.com/h4lfheart/UEFormat)).
 
 ## Build
 
@@ -21,15 +20,9 @@ cargo run --release
 cargo run --release -- path\to\model.uemodel
 ```
 
-You can also drop a `.uemodel` or `.pskx` file on the window, or use "Open with" in Explorer.
+You can also drop a `.uemodel` on the window, or use "Open with" in Explorer.
 
-## Files tab
-
-Choose a folder to list the models under it. The **Format** menu switches between
-`.uemodel` (default), `.pskx`/`.psk` and both. Double click a file to open it
-in the viewer. Right click for Open, Open file location and Copy path.
-
-## Viewer controls
+## Controls
 
 | Action | Input |
 |---|---|
@@ -46,12 +39,63 @@ in the viewer. Right click for Open, Open file location and Copy path.
 - Shading: textured, solid, normals, UV checker, vertex colors
 - Normal maps, wireframe, backface culling, floor grid, reference-pose skeleton
 - Color/normal textures picked from the material JSON, overridable by hand
+- Live preview beside the list.
+- Favorites (star or S key), tags, "Favorites only" and tag filters, saved in library.json
+- Load multiple models in the viewer (intended for games that separate parts of the mesh)
+- Merge the bones of models that have multiple parts (The merge is done after sending to bender)
+- Rename bones to .L and .R
 
-## Send to Blender
+## Models in several parts
 
-**Send to Blender** imports the selected model into the Blender window you already
-have open, with the color and normal textures connected. The viewer and finder
-work without Blender; you only need what follows for this feature.
+Some games export a character as separate files: head, body, hair and so on. The
+viewer can show them together.
+
+- Select the files in the **Files** tab and press **Open in viewer**, or add them
+  one by one with **Add to viewer**.
+- In the **Viewer** tab, **Add parts** picks more files. **Open model** and dropping
+  files on the window replace what is shown.
+- With two or more parts, a **Parts** list appears. Click a part to edit its
+  materials, untick it to hide it, or press ✖ to remove it.
+- **Send to Blender** sends the ticked parts together. Each stays a separate mesh.
+
+**Merge skeletons** gives all the parts one armature in Blender, built by bone
+name. It can be ticked when the parts' skeletons match: a bone found in two parts
+must have the same parent in both, and the parts must share more than a root bone.
+A part may have extra bones, such as hair or skirt bones. If the box is greyed
+out, the text under it says why. Where a shared bone sits in a different place in
+two parts, the first part's position is kept.
+
+Parts are placed where their files put them; the app does not move or attach them.
+Materials with the same name in two parts become one material in Blender.
+
+previews/LoadPartsMergeBones.mp4
+
+## Bone names and mirroring
+
+- **Bone names** in the Viewer toolbar writes each bone's name next to it. Names
+  that would overlap are left out; zoom in to see more of them.
+- **Rename for mirroring (.L/.R)** does what the common Blender script does:
+  `Bip001-L-Hand` becomes `Hand.L` and `Bip001-R-Hand` becomes `Hand.R`, so that
+  Blender's mirror tools work. It changes the names shown in the viewer and, when
+  you press Send to Blender, the bones in Blender (vertex groups follow). A bone
+  is left alone if its new name is already taken. The files on disk are never
+  changed.
+- The two prefixes are in **Settings > Bone names for mirroring**, so other
+  games' naming can be used. Needs bridge 1.5.0 or newer.
+
+## ORM and other packed maps
+
+These pack several values into one image, one per color channel. Select a material
+to see which texture was picked and change the channels if needed.
+
+| Texture ends in | Occlusion | Roughness | Metallic |
+|---|---|---|---|
+| `_ORM` | R | G | B |
+| `_MRO`, `_MRA` | B | G | R |
+| `_RMA` | B | R | G |
+| `_P` and others | - | G | - |
+
+The preview's lighting is an approximation, so metals will not look as they do in game.
 
 ### Requirements
 
@@ -124,16 +168,9 @@ The app's **Console** shows the reason.
 | Still not listening with the bridge ticked | Another Blender may hold the port. Close all of them and open one. **Window > Toggle System Console** shows bridge errors |
 | Imported without textures | Materials that already exist in the scene are not changed. Try a new Blender file, and check that the app's viewer shows the textures |
 
-JSON files can sit directly in the material folder or in a subfolder of it. A
-subfolder named in the model wins (`Materials/Lobby` for `SK_x_Lobby`). Glow
-shells and eye overlays start hidden; tick them in the material list to show them. A JSON
-is matched to the mesh by its `Name` field, or by its file name if it has none.
-Textures are looked up using the game path stored in the JSON, then in `Texture/`
-or `Textures/` next to the JSON, one level above it, or next to the model.
-
 ## Limits
 
-- UEFormat versions 4 to 10 (plain, GZIP or ZSTD). 
+- UEFormat versions 4 to 10 (plain, GZIP or ZSTD).
 - The preview does not reproduce Unreal material graphs (masks, tinting, hair, etc.).
 - No animation, morph targets or collision display.
 

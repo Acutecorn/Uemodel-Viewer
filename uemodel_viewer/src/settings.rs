@@ -14,6 +14,7 @@ pub struct Settings {
     /// Folder the Files tab lists when the app starts.
     pub default_folder: Option<PathBuf>,
     pub appearance: Appearance,
+    pub bones: crate::bonenames::BoneNaming,
 }
 
 /// `%APPDATA%` on Windows, `~/.config` elsewhere.
@@ -24,8 +25,13 @@ fn config_dir() -> Option<PathBuf> {
         .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".config")))
 }
 
+/// Where this app keeps its own files.
+pub fn data_dir() -> Option<PathBuf> {
+    Some(config_dir()?.join("UEModelPreviewer"))
+}
+
 fn settings_file() -> Option<PathBuf> {
-    Some(config_dir()?.join("UEModelPreviewer").join("settings.json"))
+    Some(data_dir()?.join("settings.json"))
 }
 
 fn read_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Option<T> {
