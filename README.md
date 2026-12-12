@@ -9,7 +9,7 @@ This tool lets you find all the .uemodel files in a specific folder and preview 
 
 ![3D viewer](previews/3dviewer.png)
 
-![File finder](uemodel_viewer/previews/filestab.png)
+![File finder](previews/filestab.png)
 
 Rust desktop viewer for `.uemodel` files ([UEFormat](https://github.com/h4lfheart/UEFormat)).
 
