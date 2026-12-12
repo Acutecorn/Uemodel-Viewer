@@ -7,7 +7,7 @@ I basically made this tool after I started extracting way too many meshes, and i
 
 This tool lets you find all the .uemodel files in a specific folder and preview them. It loads the textures for each mesh using the material JSON that is usually extracted alongside it.
 
-![3D viewer](uemodel_viewer/previews/3dviewer.png)
+![3D viewer](previews/3dviewer.png)
 
 ![File finder](uemodel_viewer/previews/filestab.png)
 
