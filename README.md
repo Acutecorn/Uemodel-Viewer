@@ -68,7 +68,7 @@ two parts, the first part's position is kept.
 Parts are placed where their files put them; the app does not move or attach them.
 Materials with the same name in two parts become one material in Blender.
 
-![Load Parts](previews/LoadPartsMergeBones.gif)
+
 
 ## Bone names and mirroring
 
