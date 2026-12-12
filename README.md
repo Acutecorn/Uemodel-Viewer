@@ -74,7 +74,7 @@ Materials with the same name in two parts become one material in Blender.
 
 - **Bone names** in the Viewer toolbar writes each bone's name next to it. Names
   that would overlap are left out; zoom in to see more of them.
-- **Rename for mirroring (.L/.R)** does what the common Blender script does:
+- **Rename for mirroring (.L/.R)**:
   `Bip001-L-Hand` becomes `Hand.L` and `Bip001-R-Hand` becomes `Hand.R`, so that
   Blender's mirror tools work. It changes the names shown in the viewer and, when
   you press Send to Blender, the bones in Blender (vertex groups follow). A bone
