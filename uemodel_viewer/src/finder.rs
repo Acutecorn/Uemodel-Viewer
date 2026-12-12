@@ -34,6 +34,8 @@ struct FoundFile {
     key: String,
     /// Path below the scanned folder, lowercase, for searching.
     searched: String,
+    /// The folder of the root it is in. Empty for files straight in the root.
+    top: String,
 }
 
 /// Which file types the list shows.
@@ -128,6 +130,10 @@ pub struct Finder {
     /// Set `root` without scanning it until the list is first shown.
     pending_scan: bool,
     status: String,
+    /// Folders directly inside the root, such as the games in an FModel export.
+    folders: Vec<String>,
+    /// Folders the user has switched off. New folders start out shown.
+    hidden_folders: BTreeSet<String>,
     library: Library,
     query: String,
     favorites_only: bool,
@@ -156,6 +162,8 @@ impl Default for Finder {
             receiver: None,
             pending_scan: false,
             status: "Choose a folder to begin.".to_owned(),
+            folders: Vec::new(),
+            hidden_folders: BTreeSet::new(),
             library: Library::default(),
             query: String::new(),
             favorites_only: false,
@@ -196,6 +204,8 @@ impl Finder {
         self.pending_preview = None;
         self.scanned_count = 0;
         self.status = "Scanning…".to_owned();
+        self.folders = subfolders(&root);
+        self.hidden_folders.retain(|h| self.folders.contains(h));
 
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -220,6 +230,7 @@ impl Finder {
                         modified: metadata.as_ref().and_then(|m| m.modified().ok()),
                         created: metadata.as_ref().and_then(|m| m.created().ok()),
                         key: library::key(path),
+                        top: top_folder(&root, path),
                         searched: path.strip_prefix(&root).unwrap_or(path).to_string_lossy().to_lowercase(),
                     };
                     if tx.send(ScanMessage::Found(found)).is_err() {
@@ -298,6 +309,7 @@ impl Finder {
             .filter(|&i| {
                 let item = &self.results[i];
                 self.format.matches(&item.path)
+                    && !self.hidden_folders.contains(&item.top)
                     && (!self.favorites_only || self.is_favorite(i))
                     && self.tag_filter.as_ref().is_none_or(|tag| self.tags(i).contains(tag))
                     && matches_words(&words, &item.searched, self.tags(i))
@@ -374,6 +386,43 @@ impl Finder {
             return Some(Action::Open(self.picked_paths(visible)));
         }
         (focused.is_none() && pressed(Key::S)).then_some(Action::ToggleFavorite(index))
+    }
+
+    /// Which of the root's folders are listed.
+    fn folder_menu(&mut self, ui: &mut egui::Ui) {
+        ui.label("Show folders:");
+        let total = self.folders.len();
+        let shown = self.folders.iter().filter(|f| !self.hidden_folders.contains(*f)).count();
+        let text = if shown == total { format!("All ({total})") } else { format!("{shown} of {total}") };
+        let menu = egui::ComboBox::from_id_salt("folder_filter")
+            .selected_text(text)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .height(400.0);
+        let response = menu.show_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Select all").clicked() {
+                    self.hidden_folders.clear();
+                }
+                if ui.button("Select none").clicked() {
+                    self.hidden_folders = self.folders.iter().cloned().collect();
+                }
+            });
+            ui.separator();
+            if self.folders.is_empty() {
+                ui.label("The root folder has no folders in it.");
+            }
+            for folder in &self.folders {
+                let mut on = !self.hidden_folders.contains(folder);
+                if ui.checkbox(&mut on, folder).changed() {
+                    if on {
+                        self.hidden_folders.remove(folder);
+                    } else {
+                        self.hidden_folders.insert(folder.clone());
+                    }
+                }
+            }
+        });
+        response.response.on_hover_text("Only models inside the ticked folders of the root folder are listed. Files directly in the root are always listed.");
     }
 
     /// The tag box for the selected file. Saves when the typing is done.
@@ -503,6 +552,8 @@ impl Finder {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
                     ui.memory_mut(|m| m.request_focus(search_id));
                 }
+                ui.separator();
+                self.folder_menu(ui);
                 ui.separator();
                 ui.checkbox(&mut self.favorites_only, "★ Favorites only");
                 let tags = self.library.all_tags();
@@ -742,6 +793,30 @@ impl Finder {
     }
 }
 
+/// The folders directly inside `root`, by name.
+fn subfolders(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// The first folder of `path` below `root`; empty if the file is in the root itself.
+fn top_folder(root: &Path, path: &Path) -> String {
+    let mut parts = path.strip_prefix(root).unwrap_or(path).components();
+    let first = parts.next();
+    // With nothing after it, the first part is the file's own name.
+    match (first, parts.next()) {
+        (Some(folder), Some(_)) => folder.as_os_str().to_string_lossy().into_owned(),
+        _ => String::new(),
+    }
+}
+
 /// Whether every word of the search is in the path or in a tag.
 fn matches_words(words: &[&str], path: &str, tags: &[String]) -> bool {
     words.iter().all(|word| path.contains(word) || tags.iter().any(|t| t.to_lowercase().contains(word)))
@@ -776,6 +851,13 @@ fn format_time(time: Option<SystemTime>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_top_folder_is_the_first_one_below_the_root() {
+        let root = Path::new("/export");
+        assert_eq!(top_folder(root, Path::new("/export/Game/Content/a.uemodel")), "Game");
+        assert_eq!(top_folder(root, Path::new("/export/a.uemodel")), "");
+    }
 
     #[test]
     fn every_search_word_has_to_match_the_path_or_a_tag() {
