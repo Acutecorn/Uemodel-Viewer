@@ -15,7 +15,8 @@ const LATEST: u8 = 10;
 #[derive(Default)]
 pub struct Model {
     pub name: String,
-    pub version: u8,
+    /// What to show in the UI, such as "UEFormat v10".
+    pub format: String,
     pub lods: Vec<Lod>,
     pub bones: Vec<Bone>,
 }
@@ -42,6 +43,7 @@ pub struct Section {
 }
 
 pub struct Bone {
+    pub name: String,
     pub parent: i32,
     /// Relative to the parent bone.
     pub position: [f32; 3],
@@ -125,7 +127,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
         r = Reader { data: &decompressed };
     }
 
-    let mut model = Model { name, version, ..Default::default() };
+    let mut model = Model { name, format: format!("UEFormat v{version}"), ..Default::default() };
     if version >= ATTRIBUTE_RESTRUCTURE {
         for_each_attribute(&mut r, |key, a| {
             match key {
@@ -264,18 +266,18 @@ fn read_lod_array(lod: &mut Lod, key: &str, count: usize, r: &mut Reader, versio
 
 fn read_bones(bones: &mut Vec<Bone>, count: usize, r: &mut Reader, version: u8) -> Result<()> {
     for _ in 0..count {
-        r.string()?; // bone name
+        let name = r.string()?;
         let parent = r.i32()?;
         let position = r.floats::<3>(1)?[0];
         let rotation = r.floats::<4>(1)?[0];
         let scale = if version >= ATTRIBUTE_RESTRUCTURE { r.floats::<3>(1)?[0] } else { [1.0; 3] };
-        bones.push(Bone { parent, position, rotation, scale });
+        bones.push(Bone { name, parent, position, rotation, scale });
     }
     Ok(())
 }
 
 /// Validate everything the renderer indexes with, so bad files cannot reach the GPU.
-fn finish_lod(lod: &mut Lod) -> Result<()> {
+pub(crate) fn finish_lod(lod: &mut Lod) -> Result<()> {
     let vertices = lod.positions.len();
     ensure!(lod.indices.len() % 3 == 0, "index count is not a multiple of 3");
     ensure!(lod.indices.iter().all(|&i| (i as usize) < vertices), "vertex index out of range");
@@ -413,7 +415,7 @@ mod tests {
     fn reads_sample_if_provided() {
         let Ok(path) = std::env::var("UEMODEL_SAMPLE") else { return };
         let model = parse(&std::fs::read(path).unwrap()).unwrap();
-        println!("{} v{} bones={}", model.name, model.version, model.bones.len());
+        println!("{} {} bones={}", model.name, model.format, model.bones.len());
         for lod in &model.lods {
             println!(
                 "{}: verts={} tris={} uv_channels={} color_layers={:?}",

@@ -9,6 +9,7 @@ use std::{
 
 pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "tga", "bmp", "webp"];
 
+#[derive(Clone)]
 pub struct TextureRef {
     pub parameter: String,
     pub name: String,
@@ -16,6 +17,7 @@ pub struct TextureRef {
     pub path: Option<PathBuf>,
 }
 
+#[derive(Clone)]
 pub struct Material {
     pub json: PathBuf,
     pub textures: Vec<TextureRef>,
@@ -37,10 +39,12 @@ fn discover_material_dirs(model: &Path) -> Vec<PathBuf> {
             let base = dir.join(folder);
             if base.is_dir() {
                 let candidate = base.join(relative);
-                if candidate.is_dir() {
+                let has_candidate = candidate.is_dir();
+                if has_candidate {
                     out.push(candidate);
                 }
-                if relative.as_os_str().is_empty() {
+                // Also `X/Materials` for a model in `X/Meshes`.
+                if relative.as_os_str().is_empty() || (!has_candidate && Some(dir) == model_dir.parent()) {
                     out.push(base);
                 }
             }
@@ -60,7 +64,7 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 /// the material JSON, one level above it, and next to the model.
 fn index_textures(material_dir: &Path, model_dir: &Path) -> HashMap<String, PathBuf> {
     let mut index = HashMap::new();
-    let bases = [Some(material_dir), material_dir.parent(), Some(model_dir)];
+    let bases = [Some(material_dir), material_dir.parent(), material_dir.parent().and_then(Path::parent), Some(model_dir)];
     for base in bases.into_iter().flatten() {
         for folder in ["Texture", "Textures"] {
             let Ok(entries) = fs::read_dir(base.join(folder)) else { continue };
@@ -115,9 +119,9 @@ fn read_json(path: &Path, wanted: &[(&str, &str)]) -> Option<(String, Value)> {
         .map(|(n, _)| (n.to_lowercase(), root.clone()))
 }
 
-fn material(json: PathBuf, root: &Value, model_dir: &Path) -> Material {
-    let on_disk = index_textures(json.parent().unwrap_or(model_dir), model_dir);
-    let mut entries: Vec<(&str, &str, &str)> = Vec::new(); // parameter, object name, object path
+/// The textures a material JSON lists, as (parameter, object name, object path).
+fn texture_entries(root: &Value) -> Vec<(&str, &str, &str)> {
+    let mut entries = Vec::new();
     if let Some(map) = root.get("Textures").and_then(Value::as_object) {
         entries.extend(map.iter().filter_map(|(parameter, value)| {
             // Either a path string, or an object like TextureParameterValues uses.
@@ -135,10 +139,37 @@ fn material(json: PathBuf, root: &Value, model_dir: &Path) -> Material {
         let parameter = t.pointer("/ParameterInfo/Name").and_then(Value::as_str).unwrap_or("Texture");
         entries.push((parameter, text("ObjectName"), text("ObjectPath")));
     }
-    let textures = entries
-        .into_iter()
-        .map(|(parameter, object_name, object_path)| texture_ref(parameter, object_name, object_path, model_dir, &on_disk))
-        .collect();
+    entries
+}
+
+/// The JSON of the material this one is an instance of, if it was exported.
+fn parent_json(child: &Path, root: &Value, model_dir: &Path) -> Option<(PathBuf, Value)> {
+    let game_path = root.pointer("/Properties/Parent/ObjectPath")?.as_str()?;
+    let path = find_by_game_path(model_dir, game_path, &["json"]).or_else(|| {
+        let name = game_path.rsplit('/').next()?.split('.').next()?;
+        Some(child.with_file_name(format!("{name}.json"))).filter(|p| p.is_file())
+    })?;
+    let raw = fs::read_to_string(&path).ok()?;
+    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let root = root_object(&v)?.clone();
+    Some((path, root))
+}
+
+fn material(json: PathBuf, root: &Value, model_dir: &Path) -> Material {
+    let mut textures: Vec<TextureRef> = Vec::new();
+    let mut current = Some((json.clone(), root.clone()));
+    // A material instance only lists what it changes; the rest comes from its
+    // parents. The depth limit guards against a loop.
+    for _ in 0..8 {
+        let Some((path, root)) = current else { break };
+        let on_disk = index_textures(path.parent().unwrap_or(model_dir), model_dir);
+        for (parameter, object_name, object_path) in texture_entries(&root) {
+            if !textures.iter().any(|t| t.parameter == parameter) {
+                textures.push(texture_ref(parameter, object_name, object_path, model_dir, &on_disk));
+            }
+        }
+        current = parent_json(&path, &root, model_dir);
+    }
     Material { json, textures }
 }
 
@@ -155,9 +186,15 @@ pub fn find_materials(model: &Path, wanted: &[(&str, &str)]) -> HashMap<String, 
     }
     // Then the Material(s) folders around the model.
     // JSON files may sit directly in them or one folder down, one per material.
+    // A variant folder named in the model (`Lobby` for `SK_x_Lobby`) wins.
     let mut dirs = discover_material_dirs(model);
     let subdirs: Vec<PathBuf> = dirs.iter().flat_map(|d| subdirectories(d)).collect();
-    dirs.extend(subdirs);
+    let model_words = words(model.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+    let is_variant = |d: &PathBuf| d.file_name().and_then(|n| n.to_str()).is_some_and(|n| model_words.contains(&n.to_lowercase()));
+    let (mut ordered, others): (Vec<_>, Vec<_>) = subdirs.into_iter().partition(is_variant);
+    ordered.append(&mut dirs);
+    ordered.extend(others);
+    let dirs = ordered;
     for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         for path in entries.flatten().map(|e| e.path()) {
@@ -182,45 +219,160 @@ fn texture_ref(parameter: &str, object_name: &str, object_path: &str, model_dir:
     TextureRef { parameter: parameter.to_owned(), name: name.to_owned(), game_path: object_path.to_owned(), path }
 }
 
+/// Shared particle and gem textures, never a part's own colour or normal map.
+fn is_vfx(t: &TextureRef) -> bool {
+    t.game_path.to_lowercase().contains("/vfx/")
+}
+
+fn words(name: &str) -> Vec<String> {
+    name.split('_').map(str::to_lowercase).collect()
+}
+
+/// Tiling surface detail and noise are never a part's main map.
+fn is_detail(parameter: &str, name: &str) -> bool {
+    ["detail", "noise"].iter().any(|w| parameter.contains(w) || name.contains(w))
+}
+
+const PACKED_SUFFIXES: [&str; 5] = ["_orm", "_mro", "_mra", "_rma", "_p"];
+
+/// How likely a texture is to be the colour map. 0 means it is not one.
+fn color_score(parameter: &str, name: &str) -> u32 {
+    // The texture's suffix is more reliable than the parameter: some
+    // materials plug an ID map into a parameter called "Diffuse".
+    let ends = |list: &[&str]| list.iter().any(|s| name.ends_with(s));
+    if is_detail(parameter, name)
+        || ends(&["_id", "_n", "_nm", "_nrm", "_m", "_mask", "_normal"])
+        || ends(&PACKED_SUFFIXES)
+        || ["normal", "mask", "rough", "metal", "specular", "orm"].iter().any(|w| parameter.contains(w))
+    {
+        0
+    } else if ["basecolor", "base color", "base_color", "albedo"].iter().any(|w| parameter.contains(w)) {
+        4
+    } else if ["bc", "bca", "alb"].contains(&parameter) || ends(&["_c", "_d", "_bc", "_cm", "_dif", "_diffuse", "_basecolor", "_albedo", "_alb"]) {
+        3
+    } else if parameter.contains("diffuse") || ["d", "co"].contains(&parameter) {
+        2
+    } else {
+        u32::from(parameter == "c" || parameter.contains("color"))
+    }
+}
+
+fn normal_score(parameter: &str, name: &str) -> u32 {
+    if is_detail(parameter, name) {
+        return 0;
+    }
+    let by_parameter = ["n", "nm"].contains(&parameter) || ["normal", "nrm"].iter().any(|w| parameter.contains(w));
+    if ["_n", "_nm", "_nrm", "_normal"].iter().any(|s| name.ends_with(s)) {
+        2 + u32::from(by_parameter)
+    } else {
+        u32::from(by_parameter && !PACKED_SUFFIXES.iter().any(|s| name.ends_with(s)))
+    }
+}
+
+/// How likely a texture is to pack occlusion, roughness or metallic.
+fn packed_score(parameter: &str, name: &str) -> u32 {
+    if is_detail(parameter, name) {
+        0
+    } else if PACKED_SUFFIXES.iter().any(|s| name.ends_with(s)) {
+        3
+    } else if parameter.contains("norm") || color_score(parameter, name) > 1 {
+        // "normal" contains "orm".
+        0
+    } else if ["orm", "mro", "mra", "rma", "pack"].iter().any(|w| parameter.contains(w)) || parameter == "p" || parameter.starts_with("p (") {
+        2
+    } else {
+        u32::from(parameter == "pm_specularmasks")
+    }
+}
+
+/// Which channel (0 = R to 3 = A) of the packed map holds each value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Channels {
+    pub occlusion: Option<u8>,
+    pub roughness: Option<u8>,
+    pub metallic: Option<u8>,
+}
+
+/// The usual layout for a texture with this name. Where the layout is not
+/// known, only roughness is read, from green.
+pub fn channels_for(parameter: &str, name: &str) -> Channels {
+    let (parameter, name) = (parameter.to_lowercase(), name.to_lowercase());
+    let is = |kind: &str| name.ends_with(&format!("_{kind}")) || (!name.ends_with("_p") && parameter.split([' ', '_']).any(|w| w == kind));
+    let layout = |occlusion, roughness, metallic| Channels { occlusion, roughness, metallic };
+    if is("orm") {
+        layout(Some(0), Some(1), Some(2))
+    } else if is("mro") || is("mra") {
+        layout(Some(2), Some(1), Some(0))
+    } else if is("rma") {
+        layout(Some(2), Some(0), Some(1))
+    } else {
+        layout(None, Some(1), None)
+    }
+}
+
+/// The best scoring texture. Materials also list shared effect textures, so
+/// between equals the one named like this material wins, then the first.
+fn best<'a>(material: &str, textures: &'a [TextureRef], score: fn(&str, &str) -> u32) -> Option<(&'a TextureRef, &'a PathBuf)> {
+    let material_words = words(material);
+    textures
+        .iter()
+        .filter(|t| !is_vfx(t))
+        .filter_map(|t| {
+            let path = t.path.as_ref()?;
+            let name = t.name.to_lowercase();
+            let score = score(&t.parameter.to_lowercase(), &name);
+            let shared = words(&name).iter().filter(|w| !["t", "mi"].contains(&w.as_str()) && material_words.contains(w)).count();
+            (score > 0).then_some(((score, shared), (t, path)))
+        })
+        .rev()
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, found)| found)
+}
+
 /// Best guess for the colour and normal maps. The user can override both.
-pub fn guess_maps(textures: &[TextureRef]) -> (Option<PathBuf>, Option<PathBuf>) {
-    let best = |score: fn(&str, &str) -> u32| {
-        textures
-            .iter()
-            .filter_map(|t| {
-                let path = t.path.as_ref()?;
-                let score = score(&t.parameter.to_lowercase(), &t.name.to_lowercase());
-                (score > 0).then_some((score, path))
-            })
-            // First entry wins on a tie.
-            .rev()
-            .max_by_key(|(score, _)| *score)
-            .map(|(_, path)| path.clone())
-    };
-    let color = best(|parameter, name| {
-        // The texture's suffix is more reliable than the parameter: some
-        // materials plug an ID map into a parameter called "Diffuse".
-        let not_color = ["_id", "_n", "_p", "_m", "_orm", "_mask", "_normal"].iter().any(|s| name.ends_with(s));
-        if not_color || ["normal", "mask", "rough", "metal", "specular", "orm"].iter().any(|w| parameter.contains(w)) {
-            0
-        } else if ["basecolor", "base color", "base_color", "albedo"].iter().any(|w| parameter.contains(w)) {
-            4
-        } else if ["_c", "_d", "_bc", "_basecolor"].iter().any(|s| name.ends_with(s)) {
-            3
-        } else if parameter.contains("diffuse") {
-            2
-        } else {
-            u32::from(parameter.contains("color"))
-        }
-    });
-    let normal = best(|parameter, name| {
-        if name.ends_with("_n") || name.ends_with("_normal") {
-            2 + u32::from(parameter.contains("normal"))
-        } else {
-            u32::from(parameter.contains("normal"))
-        }
-    });
-    (color, normal)
+pub fn guess_maps(material: &str, textures: &[TextureRef]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let path = |score| best(material, textures, score).map(|(_, p)| p.clone());
+    (path(color_score), path(normal_score))
+}
+
+/// Best guess for the packed map and its channel layout.
+pub fn guess_packed(material: &str, textures: &[TextureRef]) -> (Option<PathBuf>, Channels) {
+    match best(material, textures, packed_score) {
+        Some((t, path)) => (Some(path.clone()), channels_for(&t.parameter, &t.name)),
+        None => (None, Channels::default()),
+    }
+}
+
+/// Glow shells and eye overlays only make sense with the game's shaders. Drawn
+/// as solid surfaces they cover the model, so they start hidden.
+pub fn is_effect_layer(name: &str, material: Option<&Material>) -> bool {
+    let words = words(name);
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let shell = has("rim") || has("outline") || words.iter().any(|w| w.contains("rimlight"));
+    let eye = has("eye") || has("eyes");
+    let Some(material) = material else { return shell };
+    let colors: Vec<&TextureRef> = material
+        .textures
+        .iter()
+        .filter(|t| color_score(&t.parameter.to_lowercase(), &t.name.to_lowercase()) > 0)
+        .collect();
+    // A black base colour with an opacity mask is a shadow overlay.
+    let black_overlay = !colors.is_empty()
+        && colors.iter().all(|t| t.name.to_lowercase().ends_with("_black"))
+        && material.textures.iter().any(|t| t.parameter.to_lowercase().contains("opacity"));
+    (colors.is_empty() && (shell || eye)) || black_overlay
+}
+
+/// Whether a missing file would have been a packed map.
+pub fn is_packed(t: &TextureRef) -> bool {
+    !is_vfx(t) && packed_score(&t.parameter.to_lowercase(), &t.name.to_lowercase()) > 0
+}
+
+/// Whether a missing file would have been a colour or normal map.
+pub fn is_color_or_normal(t: &TextureRef) -> (bool, bool) {
+    let (parameter, name) = (t.parameter.to_lowercase(), t.name.to_lowercase());
+    let usable = !is_vfx(t);
+    (usable && color_score(&parameter, &name) > 0, usable && normal_score(&parameter, &name) > 0)
 }
 
 #[cfg(test)]
@@ -247,7 +399,7 @@ mod tests {
         fs::write(material_dir.join("MI_Body.json"), json).unwrap();
 
         let found = find_materials(&model_dir.join("a.uemodel"), &[("mi_body", "")]);
-        let (color, normal) = guess_maps(&found["mi_body"].textures);
+        let (color, normal) = guess_maps("MI_Body", &found["mi_body"].textures);
         assert_eq!(color.unwrap().file_name().unwrap(), "T_Body_D.png");
         assert_eq!(normal.unwrap().file_name().unwrap(), "T_Body_N.png");
         fs::remove_dir_all(root).unwrap();
@@ -275,7 +427,7 @@ mod tests {
         // Found both by scanning and by the path recorded in the mesh.
         for game_path in ["", "/Game/Characters/PC/MESH/016/Material/011/MI_PartA.MI_PartA"] {
             let found = find_materials(&model_dir.join("a.uemodel"), &[("MI_PartA", game_path)]);
-            let (color, normal) = guess_maps(&found["mi_parta"].textures);
+            let (color, normal) = guess_maps("MI_PartA", &found["mi_parta"].textures);
             assert_eq!(color.unwrap().file_name().unwrap(), "T_C.png");
             assert_eq!(normal.unwrap().file_name().unwrap(), "T_N.png");
         }
@@ -297,7 +449,7 @@ mod tests {
             println!("  {} -> {}", t.parameter, t.name);
             t.path = Some(PathBuf::from(&t.name));
         }
-        println!("guess: {:?}", guess_maps(&textures));
+        println!("guess: {:?}", guess_maps(stem, &textures));
     }
 
     #[test]
@@ -317,10 +469,94 @@ mod tests {
         for file in ["MI_Object.json", "MI_Package.json"] {
             fs::write(json_dir.join(file), json).unwrap();
             let found = find_materials(&model_dir.join("a.uemodel"), &[("MI_Object", game_path)]);
-            let (color, _) = guess_maps(&found["mi_object"].textures);
+            let (color, _) = guess_maps("MI_Object", &found["mi_object"].textures);
             assert_eq!(color.unwrap().file_name().unwrap(), "T_A_C.png");
             fs::remove_file(json_dir.join(file)).unwrap();
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn texture(parameter: &str, name: &str) -> TextureRef {
+        TextureRef { parameter: parameter.into(), name: name.into(), game_path: String::new(), path: Some(name.into()) }
+    }
+
+    #[test]
+    fn prefers_the_texture_named_like_the_material() {
+        let textures = [
+            texture("BaseNormal", "T_Diamond_98_001_N"),
+            texture("DiaColorTex", "T_Aurora_36_001_D"),
+            texture("NormalMap", "T_1053001_Equip_04_N"),
+            texture("DiffuseTex", "T_1053001_Equip_04_D"),
+        ];
+        let (color, normal) = guess_maps("MI_1053001_Equip_05", &textures);
+        assert_eq!(color.unwrap(), PathBuf::from("T_1053001_Equip_04_D"));
+        assert_eq!(normal.unwrap(), PathBuf::from("T_1053001_Equip_04_N"));
+    }
+
+    #[test]
+    fn never_picks_vfx_textures() {
+        let mut gem = texture("BaseNormal", "T_Diamond_N");
+        gem.game_path = "/Game/X/VFX/Textures/T_Diamond_N.0".into();
+        assert_eq!(guess_maps("MI_Eyes", &[gem]), (None, None));
+    }
+
+    #[test]
+    fn hides_only_effect_layers() {
+        let material = |textures| Material { json: PathBuf::new(), textures };
+        let reflection = material(vec![texture("FakeReflection", "T_Common_EpicQuad")]);
+        let iris = material(vec![texture("IrisBaseColor", "T_Eyes_D")]);
+        let shadow = material(vec![texture("BaseColor", "T_Common_Black"), texture("OpacityMask", "T_Shadow")]);
+        assert!(is_effect_layer("MI_1_Rim_HeroList", Some(&material(vec![]))));
+        assert!(is_effect_layer("MI_1_Eyes_02", Some(&reflection)));
+        assert!(is_effect_layer("MI_1_Eyes_03", Some(&shadow)));
+        assert!(!is_effect_layer("MI_1_Eyes_01", Some(&iris)));
+        assert!(!is_effect_layer("MI_1_Trim", Some(&material(vec![]))));
+        assert!(!is_effect_layer("MI_1_Eyes_01", None));
+    }
+
+    #[test]
+    fn recognises_short_names_and_skips_detail_maps() {
+        for (parameter, name) in [("BC", "T_A_B"), ("ALB", "T_A"), ("D", "T_A_Dif")] {
+            assert!(guess_maps("MI_A", &[texture(parameter, name)]).0.is_some(), "{parameter} {name}");
+        }
+        for (parameter, name) in [("N", "T_A_NRM"), ("NM", "T_A_x"), ("Bump", "T_A_NM")] {
+            assert!(guess_maps("MI_A", &[texture(parameter, name)]).1.is_some(), "{parameter} {name}");
+        }
+        assert_eq!(guess_maps("MI_A", &[texture("DetailNormal", "T_Skin_Detail_N")]), (None, None));
+        assert_eq!(guess_packed("MI_A", &[texture("Normal", "T_A_N")]).0, None);
+    }
+
+    #[test]
+    fn finds_packed_maps_and_their_channels() {
+        let orm = Channels { occlusion: Some(0), roughness: Some(1), metallic: Some(2) };
+        let rough_only = Channels { occlusion: None, roughness: Some(1), metallic: None };
+        let found = guess_packed("MI_A", &[texture("BaseColor", "T_A_D"), texture("ORM", "T_A_ORM")]);
+        assert_eq!(found, (Some("T_A_ORM".into()), orm));
+        // FModel files a `_P` map under several names.
+        let textures = [texture("PM_Normals", "T_A_N"), texture("P (NoneVT)", "T_Body_P"), texture("T_Body_P", "T_Body_P")];
+        assert_eq!(guess_packed("MI_A", &textures), (Some("T_Body_P".into()), rough_only));
+    }
+
+    #[test]
+    fn inherits_textures_from_the_parent_material() {
+        let root = std::env::temp_dir().join(format!("uemodel_parent_{}", std::process::id()));
+        let dir = root.join("F/Materials");
+        fs::create_dir_all(&dir).unwrap();
+        let entry = |p: &str, t: &str| format!(r#"{{"ParameterInfo":{{"Name":"{p}"}},"ParameterValue":{{"ObjectName":"Texture2D'{t}'","ObjectPath":"/Game/X/{t}.0"}}}}"#);
+        let child = format!(
+            r#"[{{"Name":"MI_Child","Properties":{{"Parent":{{"ObjectPath":"/Game/Elsewhere/MI_Base.0"}},"TextureParameterValues":[{}]}}}}]"#,
+            entry("BaseColor", "T_Child_D")
+        );
+        let parent = format!(
+            r#"[{{"Name":"MI_Base","Properties":{{"TextureParameterValues":[{},{}]}}}}]"#,
+            entry("BaseColor", "T_Base_D"),
+            entry("ORM", "T_Base_ORM")
+        );
+        fs::write(dir.join("MI_Child.json"), child).unwrap();
+        fs::write(dir.join("MI_Base.json"), parent).unwrap();
+        let found = find_materials(&root.join("F/a.uemodel"), &[("MI_Child", "")]);
+        let names: Vec<&str> = found["mi_child"].textures.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["T_Child_D", "T_Base_ORM"]);
         fs::remove_dir_all(root).unwrap();
     }
 }

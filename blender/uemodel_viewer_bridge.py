@@ -1,5 +1,8 @@
 """Receives models from UEModel Previewer and imports them with the UEFormat add-on.
 
+.uemodel files need the UEFormat add-on; .psk and .pskx need the PSK/PSA add-on
+(io_scene_psk_psa, version 8.x for Blender 4.5).
+
 Install: Edit > Preferences > Add-ons > (arrow menu) > Install from Disk, pick this
 file and enable it. Listens on this computer only (127.0.0.1).
 """
@@ -7,7 +10,7 @@ file and enable it. Listens on this computer only (127.0.0.1).
 bl_info = {
     "name": "UEModel Viewer Bridge",
     "author": "UEModel Previewer",
-    "version": (1, 0, 0),
+    "version": (1, 4, 0),
     "blender": (4, 2, 0),
     "location": "Runs in the background",
     "description": "Import models sent from UEModel Previewer",
@@ -16,6 +19,7 @@ bl_info = {
 
 import json
 import queue
+import re
 import socket
 import sys
 import threading
@@ -81,10 +85,23 @@ def _image(path: str | None):
     return bpy.data.images.load(path, check_existing=True)
 
 
+def _make_transparent(material) -> None:
+    """For parts hidden in the app, such as glow shells. Nothing is deleted."""
+    material.use_nodes = True
+    shader = next(n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    shader.inputs["Alpha"].default_value = 0.0
+    material.surface_render_method = "BLENDED"
+    material.diffuse_color[3] = 0.0
+
+
 def _set_up_material(material, maps: dict) -> bool:
+    if maps.get("hidden"):
+        _make_transparent(material)
+        return False
     color = _image(maps.get("color"))
     normal = _image(maps.get("normal"))
-    if color is None and normal is None:
+    packed = _image(maps.get("packed"))
+    if color is None and normal is None and packed is None:
         return False
 
     material.use_nodes = True
@@ -125,35 +142,139 @@ def _set_up_material(material, maps: dict) -> bool:
         links.new(split.outputs["Blue"], join.inputs["Blue"])
         links.new(join.outputs["Color"], normal_map.inputs["Color"])
         links.new(normal_map.outputs["Normal"], shader.inputs["Normal"])
+
+    if packed is not None:
+        packed.colorspace_settings.name = "Non-Color"
+        packed.alpha_mode = "CHANNEL_PACKED"
+        texture = node("ShaderNodeTexImage", -720, -20)
+        texture.image = packed
+        split = node("ShaderNodeSeparateColor", -420, -300)
+        links.new(texture.outputs["Color"], split.inputs["Color"])
+        outputs = [split.outputs["Red"], split.outputs["Green"], split.outputs["Blue"], texture.outputs["Alpha"]]
+        # Occlusion is left out: the Principled shader has no input for it.
+        for key, socket_name in (("roughness", "Roughness"), ("metallic", "Metallic")):
+            if maps.get(key) in (0, 1, 2, 3):
+                links.new(outputs[maps[key]], shader.inputs[socket_name])
     return True
 
 
-def _import(request: dict) -> str:
-    model = Path(str(request.get("model", "")))
-    if model.suffix.lower() != ".uemodel" or not model.is_file():
+def _check_model(part: dict) -> Path:
+    """Everything that can be known before importing, so a bad part imports nothing."""
+    model = Path(str(part.get("model", "")))
+    suffix = model.suffix.lower()
+    if suffix not in {".uemodel", ".psk", ".pskx"} or not model.is_file():
         raise ValueError(f"model file not found: {model}")
-    if not hasattr(bpy.types, "UF_OT_import_uemodel"):
-        raise ValueError("the UEFormat add-on is not enabled in Blender")
+    if suffix == ".uemodel":
+        if not hasattr(bpy.types, "UF_OT_import_uemodel"):
+            raise ValueError("the UEFormat add-on is not enabled in Blender")
+    elif not hasattr(bpy.types, "PSK_OT_import_file"):
+        raise ValueError("the PSK/PSA add-on (io_scene_psk_psa) is not enabled in Blender")
+    return model
 
+
+def _import_part(model: Path, materials: dict) -> tuple[list, int]:
+    """Import one file. Returns its new objects and how many materials got textures."""
     if bpy.context.object is not None and bpy.context.object.mode != "OBJECT":
         bpy.ops.object.mode_set(mode="OBJECT")
     objects_before = set(bpy.data.objects)
     materials_before = set(bpy.data.materials)
 
-    bpy.ops.uf.import_uemodel(directory=str(model.parent), files=[{"name": model.name}])
+    if model.suffix.lower() == ".uemodel":
+        bpy.ops.uf.import_uemodel(directory=str(model.parent), files=[{"name": model.name}])
+    else:
+        # ActorX is in centimetres; 0.01 matches the size UEFormat imports at.
+        bpy.ops.psk.import_file(filepath=str(model), scale=0.01)
 
-    objects = set(bpy.data.objects) - objects_before
+    objects = [o for o in bpy.data.objects if o not in objects_before]
     if not objects:
-        raise ValueError("UEFormat imported nothing; see Blender's system console")
+        raise ValueError("nothing was imported; see Blender's system console")
 
     # Only new materials, so ones you have already edited are left alone.
-    wanted = {name[:63]: maps for name, maps in request.get("materials", {}).items()}
-    textured = sum(
-        _set_up_material(material, wanted[material.name])
-        for material in set(bpy.data.materials) - materials_before
-        if material.name in wanted
-    )
-    return f"Imported {model.stem} into Blender, {textured} material(s) textured."
+    wanted = {name[:63]: maps for name, maps in materials.items()}
+    textured = 0
+    for material in set(bpy.data.materials) - materials_before:
+        # Blender numbers a name that is already taken: "MI_Body.001".
+        name = material.name if material.name in wanted else re.sub(r"\.\d{3}$", "", material.name)
+        if name in wanted:
+            textured += _set_up_material(material, wanted[name])
+    return objects, textured
+
+
+def _only_active(obj) -> None:
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
+def _merge_armatures(armatures: list) -> int:
+    """Join them into the first one, matching bones by name. Returns its bone count."""
+    base, others = armatures[0], armatures[1:]
+    known = {bone.name for bone in base.data.bones}
+    parents = {}  # of the bones the other parts add
+    for other in others:
+        added = {b.name: b.parent.name if b.parent else None for b in other.data.bones if b.name not in known}
+        parents.update(added)
+        # Joining would keep a second copy of a bone as "name.001".
+        _only_active(other)
+        bpy.ops.object.mode_set(mode="EDIT")
+        edit_bones = other.data.edit_bones
+        for bone in [b for b in edit_bones if b.name in known]:
+            edit_bones.remove(bone)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        known.update(added)
+
+    # Meshes that follow a joined armature have to follow the first one instead.
+    # Where they are is noted first: joining deletes their parents.
+    bpy.context.view_layer.update()
+    children = {o: o.matrix_world.copy() for o in bpy.data.objects if o.parent in others}
+    modifiers = [m for o in bpy.data.objects for m in o.modifiers if m.type == "ARMATURE" and m.object in others]
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for armature in armatures:
+        armature.select_set(True)
+    bpy.context.view_layer.objects.active = base
+    bpy.ops.object.join()
+
+    for child, world in children.items():
+        child.parent = base
+        child.parent_type = "OBJECT"
+        child.matrix_parent_inverse.identity()
+        child.matrix_basis = base.matrix_world.inverted() @ world
+    for modifier in modifiers:
+        modifier.object = base
+
+    _only_active(base)
+    bpy.ops.object.mode_set(mode="EDIT")
+    edit_bones = base.data.edit_bones
+    for name, parent in parents.items():
+        if parent is not None and name in edit_bones and parent in edit_bones:
+            edit_bones[name].parent = edit_bones[parent]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return len(base.data.bones)
+
+
+def _import(request: dict) -> str:
+    parts = request.get("parts") or [request]
+    models = [_check_model(part) for part in parts]
+
+    textured = 0
+    armatures = []
+    for number, (model, part) in enumerate(zip(models, parts)):
+        try:
+            objects, count = _import_part(model, part.get("materials", {}))
+        except Exception as error:
+            if number == 0:
+                raise
+            raise ValueError(f"{model.name} failed after {number} part(s) were imported: {error}") from error
+        textured += count
+        armatures += [o for o in objects if o.type == "ARMATURE"]
+
+    what = models[0].stem if len(models) == 1 else f"{len(models)} parts"
+    message = f"Imported {what} into Blender, {textured} material(s) textured."
+    if request.get("merge_skeletons") and len(armatures) > 1:
+        bones = _merge_armatures(armatures)
+        message += f" Skeletons merged ({bones} bones)."
+    return message
 
 
 def _process_requests() -> float:

@@ -1,6 +1,10 @@
 //! Orbit camera and OpenGL renderer for the 3D view.
 
-use crate::uemodel::{Lod, Model};
+use crate::{
+    assets::Channels,
+    console,
+    uemodel::Model,
+};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Quat, Vec3};
 use std::{
@@ -32,11 +36,11 @@ impl Default for Camera {
 }
 
 impl Camera {
-    /// Frame the whole mesh, looking from the front.
-    pub fn fit(lod: &Lod, aspect: f32) -> Self {
+    /// Frame all the points, looking from the front.
+    pub fn fit<'a>(points: impl Iterator<Item = &'a [f32; 3]>, aspect: f32) -> Self {
         let mut min = Vec3::splat(f32::MAX);
         let mut max = Vec3::splat(f32::MIN);
-        for &p in &lod.positions {
+        for &p in points {
             min = min.min(to_view(p));
             max = max.max(to_view(p));
         }
@@ -95,10 +99,22 @@ pub enum Shading {
     Normals,
     UvChecker,
     VertexColor,
+    Occlusion,
+    Roughness,
+    Metallic,
 }
 
 impl Shading {
-    pub const ALL: [Shading; 5] = [Self::Textured, Self::Solid, Self::Normals, Self::UvChecker, Self::VertexColor];
+    pub const ALL: [Shading; 8] = [
+        Self::Textured,
+        Self::Solid,
+        Self::Normals,
+        Self::UvChecker,
+        Self::VertexColor,
+        Self::Occlusion,
+        Self::Roughness,
+        Self::Metallic,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -107,9 +123,15 @@ impl Shading {
             Self::Normals => "Normals",
             Self::UvChecker => "UV checker",
             Self::VertexColor => "Vertex colors",
+            Self::Occlusion => "Occlusion",
+            Self::Roughness => "Roughness",
+            Self::Metallic => "Metallic",
         }
     }
 }
+
+/// Shader mode for the grid, wireframe and skeleton, after the `Shading` ones.
+const FLAT: i32 = 8;
 
 #[derive(Clone, Copy)]
 pub struct Options {
@@ -118,12 +140,14 @@ pub struct Options {
     pub grid: bool,
     pub skeleton: bool,
     pub normal_maps: bool,
+    pub packed_maps: bool,
+    pub background: [f32; 3],
     pub cull_backfaces: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { shading: Shading::Textured, wireframe: false, grid: true, skeleton: false, normal_maps: true, cull_backfaces: false }
+        Self { shading: Shading::Textured, wireframe: false, grid: true, skeleton: false, normal_maps: true, packed_maps: true, background: [0.105, 0.115, 0.13], cull_backfaces: false }
     }
 }
 
@@ -135,6 +159,8 @@ pub struct DrawSection {
     pub tint: [f32; 3],
     pub color_map: Option<PathBuf>,
     pub normal_map: Option<PathBuf>,
+    pub packed_map: Option<PathBuf>,
+    pub channels: Channels,
     pub alpha_cutout: bool,
 }
 
@@ -161,7 +187,6 @@ pub struct Renderer {
     skeleton: Option<Buffer>,
     /// `None` records a texture that failed to load, so it is not retried every frame.
     textures: HashMap<PathBuf, Option<glow::Texture>>,
-    pub errors: Vec<String>,
 }
 
 const VERTEX_SHADER: &str = r#"#version 330 core
@@ -189,11 +214,15 @@ in vec3 v_normal;
 in vec2 v_uv;
 in vec4 v_color;
 out vec4 o_color;
-uniform int u_mode;            // 0 textured, 1 solid, 2 normals, 3 uv checker, 4 vertex color, 5 flat
+uniform int u_mode;            // 0 textured, 1 solid, 2 normals, 3 uv checker, 4 vertex color,
+                               // 5 occlusion, 6 roughness, 7 metallic, 8 flat
 uniform vec3 u_tint;
 uniform vec3 u_eye;
 uniform sampler2D u_color_map;
 uniform sampler2D u_normal_map;
+uniform sampler2D u_packed_map;
+uniform bool u_has_packed_map;
+uniform ivec3 u_channels;      // occlusion, roughness, metallic; -1 is none
 uniform bool u_has_color_map;
 uniform bool u_has_normal_map;
 uniform bool u_alpha_cutout;
@@ -214,12 +243,45 @@ vec3 apply_normal_map(vec3 n) {
     return normalize(t * s * xy.x + b * s * xy.y + n * z);
 }
 
+// Lighting for materials with a packed map. `env` stands in for reflections,
+// so that metals are not simply black.
+vec3 shade_packed(vec3 base, vec3 n, vec3 view, vec3 key, float ambient, float ao, float rough, float metal) {
+    float ndl = max(dot(n, key), 0.0);
+    float ndv = max(dot(n, view), 0.001);
+    vec3 h = normalize(key + view);
+    float ndh = max(dot(n, h), 0.0);
+    float a = max(rough * rough, 0.05);
+    float d = ndh * ndh * (a * a - 1.0) + 1.0;
+    float k = a * 0.5;
+    float vis = 0.25 / ((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k));
+    vec3 f0 = mix(vec3(0.04), base, metal);
+    vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(view, h), 0.0), 5.0);
+    vec3 spec = min(a * a / (d * d) * vis * fresnel * ndl * 0.7, vec3(1.5));
+
+    float up = reflect(-view, n).y;
+    float env = mix(mix(0.15, 0.85, smoothstep(-rough - 0.05, rough + 0.05, up)), ambient + 0.15, rough);
+    vec3 grazing = max(vec3(1.0 - rough), f0) - f0;
+    vec3 reflection = env * (f0 + grazing * pow(1.0 - ndv, 5.0));
+
+    float shadow = mix(1.0, ao, 0.5);
+    vec3 body = base * (1.0 - metal) * (ambient * ao + 0.7 * ndl * shadow);
+    return body + spec * shadow + reflection * ao;
+}
+
 void main() {
-    if (u_mode == 5) { o_color = vec4(u_tint, 1.0); return; }
+    if (u_mode == 8) { o_color = vec4(u_tint, 1.0); return; }
 
     vec3 view = normalize(u_eye - v_position);
     vec3 n = normalize(v_normal);
     if (!gl_FrontFacing) n = -n;
+
+    float ao = 1.0, rough = 1.0, metal = 0.0;
+    if (u_has_packed_map) {
+        vec4 orm = texture(u_packed_map, v_uv);
+        if (u_channels.x >= 0) ao = orm[u_channels.x];
+        if (u_channels.y >= 0) rough = orm[u_channels.y];
+        if (u_channels.z >= 0) metal = orm[u_channels.z];
+    }
 
     vec3 base = u_tint;
     if (u_mode == 0 && u_has_color_map) {
@@ -235,12 +297,23 @@ void main() {
     if (u_mode == 0 && u_has_normal_map) n = apply_normal_map(n);
     if (u_mode == 2) { o_color = vec4(n * 0.5 + 0.5, 1.0); return; }
     if (u_mode == 4) { o_color = vec4(base, 1.0); return; }
+    if (u_mode >= 5) {
+        int channel = u_channels[u_mode - 5];
+        float value = u_mode == 5 ? ao : u_mode == 6 ? rough : metal;
+        // Purple marks parts that have no value for this.
+        o_color = u_has_packed_map && channel >= 0 ? vec4(vec3(value), 1.0) : vec4(0.28, 0.12, 0.34, 1.0);
+        return;
+    }
 
     // Headlight plus a sky/ground term, so every side stays readable.
     vec3 key = normalize(view + vec3(0.35, 0.5, 0.2));
     float diffuse = max(dot(n, key), 0.0);
     float ambient = mix(0.28, 0.46, n.y * 0.5 + 0.5);
     float spec = pow(max(dot(n, normalize(key + view)), 0.0), 40.0) * 0.08;
+    if (u_mode == 0 && u_has_packed_map) {
+        o_color = vec4(shade_packed(base, n, view, key, ambient, ao, rough, metal), 1.0);
+        return;
+    }
     o_color = vec4(base * (ambient + 0.7 * diffuse) + spec, 1.0);
 }
 "#;
@@ -266,22 +339,29 @@ impl Renderer {
             }
             program
         };
-        Ok(Self { program, mesh: None, grid: None, skeleton: None, textures: HashMap::new(), errors: Vec::new() })
+        Ok(Self { program, mesh: None, grid: None, skeleton: None, textures: HashMap::new() })
     }
 
-    /// Replace the uploaded geometry with one LOD of `model`.
-    pub fn set_mesh(&mut self, gl: &glow::Context, model: &Model, lod_index: usize) {
-        let lod = &model.lods[lod_index];
-        let colors = lod.colors.first().map(|c| &c.1);
-        let uvs = lod.uvs.first();
-        let vertices: Vec<Vertex> = (0..lod.positions.len())
-            .map(|i| Vertex {
+    /// Replace the uploaded geometry with one LOD of each model. Their indices
+    /// follow each other in the order given.
+    pub fn set_mesh(&mut self, gl: &glow::Context, meshes: &[(&Model, usize)]) {
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut bones = Vec::new();
+        for &(model, lod_index) in meshes {
+            let lod = &model.lods[lod_index];
+            let colors = lod.colors.first().map(|c| &c.1);
+            let uvs = lod.uvs.first();
+            let base = vertices.len() as u32;
+            vertices.extend((0..lod.positions.len()).map(|i| Vertex {
                 position: to_view(lod.positions[i]).to_array(),
                 normal: to_view(lod.normals[i]).to_array(),
                 uv: uvs.map_or([0.0; 2], |u| u[i]),
                 color: colors.map_or([255; 4], |c| c[i]),
-            })
-            .collect();
+            }));
+            indices.extend(lod.indices.iter().map(|&i| base + i));
+            bones.extend(skeleton_lines(model));
+        }
 
         let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         for v in &vertices {
@@ -292,11 +372,13 @@ impl Renderer {
         for old in [self.mesh.take(), self.grid.take(), self.skeleton.take()].into_iter().flatten() {
             delete_buffer(gl, old);
         }
-        self.mesh = upload(gl, &vertices, Some(&lod.indices), &mut self.errors);
-        self.grid = upload(gl, &grid_lines(min, max), None, &mut self.errors);
-        let bones = skeleton_lines(model);
+        if vertices.is_empty() {
+            return;
+        }
+        self.mesh = upload(gl, &vertices, Some(&indices));
+        self.grid = upload(gl, &grid_lines(min, max), None);
         if !bones.is_empty() {
-            self.skeleton = upload(gl, &bones, None, &mut self.errors);
+            self.skeleton = upload(gl, &bones, None);
         }
     }
 
@@ -305,7 +387,6 @@ impl Renderer {
             // SAFETY: the texture was created on this context and is dropped from the map.
             unsafe { gl.delete_texture(texture) };
         }
-        self.errors.clear();
     }
 
     fn texture(&mut self, gl: &glow::Context, path: &Path) -> Option<glow::Texture> {
@@ -315,7 +396,7 @@ impl Renderer {
         let texture = match load_texture(gl, path) {
             Ok(t) => Some(t),
             Err(e) => {
-                self.errors.push(format!("{}: {e}", path.display()));
+                console::error(format!("Texture {}: {e}", path.display()));
                 None
             }
         };
@@ -330,16 +411,17 @@ impl Renderer {
             .map(|s| {
                 let color = s.color_map.as_deref().and_then(|p| self.texture(gl, p));
                 let normal = s.normal_map.as_deref().filter(|_| options.normal_maps).and_then(|p| self.texture(gl, p));
-                (color, normal)
+                let packed = s.packed_map.as_deref().filter(|_| options.packed_maps).and_then(|p| self.texture(gl, p));
+                (color, normal, packed)
             })
             .collect();
-        let Some(mesh) = &self.mesh else { return };
         let matrix = camera.view_projection(aspect);
 
         // SAFETY: all objects belong to this context, and index ranges were
         // validated by the parser.
         unsafe {
-            gl.clear_color(0.105, 0.115, 0.13, 1.0);
+            let [r, g, b] = options.background;
+            gl.clear_color(r, g, b, 1.0);
             gl.depth_mask(true);
             gl.clear_depth_f32(1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
@@ -347,6 +429,12 @@ impl Renderer {
             gl.depth_func(glow::LEQUAL);
             gl.disable(glow::BLEND);
 
+            // With every part hidden there is only the background.
+            let Some(mesh) = &self.mesh else {
+                gl.enable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                return;
+            };
             gl.use_program(Some(self.program));
             let at = |name| gl.get_uniform_location(self.program, name);
             gl.uniform_matrix_4_f32_slice(at("u_view_projection").as_ref(), false, &matrix.to_cols_array());
@@ -354,6 +442,9 @@ impl Renderer {
             gl.uniform_3_f32(at("u_eye").as_ref(), eye.x, eye.y, eye.z);
             gl.uniform_1_i32(at("u_color_map").as_ref(), 0);
             gl.uniform_1_i32(at("u_normal_map").as_ref(), 1);
+            gl.uniform_1_i32(at("u_packed_map").as_ref(), 2);
+            let has_packed = at("u_has_packed_map");
+            let channels = at("u_channels");
             let mode = at("u_mode");
             let tint = at("u_tint");
             let has_color = at("u_has_color_map");
@@ -362,7 +453,7 @@ impl Renderer {
 
             if options.grid {
                 if let Some(grid) = &self.grid {
-                    gl.uniform_1_i32(mode.as_ref(), 5);
+                    gl.uniform_1_i32(mode.as_ref(), FLAT);
                     gl.uniform_3_f32(tint.as_ref(), 0.25, 0.27, 0.31);
                     gl.bind_vertex_array(Some(grid.vao));
                     gl.draw_arrays(glow::LINES, 0, grid.count);
@@ -377,7 +468,12 @@ impl Renderer {
             gl.bind_vertex_array(Some(mesh.vao));
             gl.enable(glow::POLYGON_OFFSET_FILL);
             gl.polygon_offset(1.0, 1.0);
-            for (s, (color, normal)) in sections.iter().zip(&maps) {
+            for (s, (color, normal, packed)) in sections.iter().zip(&maps) {
+                let index = |c: Option<u8>| c.map_or(-1, i32::from);
+                gl.uniform_3_i32(channels.as_ref(), index(s.channels.occlusion), index(s.channels.roughness), index(s.channels.metallic));
+                gl.uniform_1_i32(has_packed.as_ref(), packed.is_some() as i32);
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, *packed);
                 gl.uniform_1_i32(mode.as_ref(), options.shading as i32);
                 gl.uniform_3_f32(tint.as_ref(), s.tint[0], s.tint[1], s.tint[2]);
                 gl.uniform_1_i32(has_color.as_ref(), color.is_some() as i32);
@@ -393,7 +489,7 @@ impl Renderer {
 
             if options.wireframe {
                 gl.polygon_mode(glow::FRONT_AND_BACK, glow::LINE);
-                gl.uniform_1_i32(mode.as_ref(), 5);
+                gl.uniform_1_i32(mode.as_ref(), FLAT);
                 gl.uniform_3_f32(tint.as_ref(), 0.05, 0.85, 0.75);
                 for s in sections {
                     gl.draw_elements(glow::TRIANGLES, s.index_count as i32, glow::UNSIGNED_INT, (s.first_index * 4) as i32);
@@ -405,7 +501,7 @@ impl Renderer {
             if options.skeleton {
                 if let Some(bones) = &self.skeleton {
                     gl.disable(glow::DEPTH_TEST);
-                    gl.uniform_1_i32(mode.as_ref(), 5);
+                    gl.uniform_1_i32(mode.as_ref(), FLAT);
                     gl.uniform_3_f32(tint.as_ref(), 1.0, 0.75, 0.2);
                     gl.bind_vertex_array(Some(bones.vao));
                     gl.draw_arrays(glow::LINES, 0, bones.count);
@@ -477,7 +573,7 @@ fn skeleton_lines(model: &Model) -> Vec<Vertex> {
     out
 }
 
-fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>, errors: &mut Vec<String>) -> Option<Buffer> {
+fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>) -> Option<Buffer> {
     // SAFETY: the attribute layout below matches `Vertex` (repr(C)).
     let result = unsafe {
         (|| -> Result<Buffer, String> {
@@ -506,7 +602,7 @@ fn upload(gl: &glow::Context, vertices: &[Vertex], indices: Option<&[u32]>, erro
             Ok(Buffer { vao, vbo, ebo, count: count as i32 })
         })()
     };
-    result.map_err(|e| errors.push(format!("GPU upload failed: {e}"))).ok()
+    result.map_err(|e| console::error(format!("GPU upload failed: {e}"))).ok()
 }
 
 fn delete_buffer(gl: &glow::Context, buffer: Buffer) {
