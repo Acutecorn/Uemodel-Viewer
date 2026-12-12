@@ -7,9 +7,9 @@ I basically made this tool after I started extracting way too many meshes, and i
 
 This tool lets you find all the .uemodel files in a specific folder and preview them. It loads the textures for each mesh using the material JSON that is usually extracted alongside it.
 
-![3D viewer](previews/3dviewer.png)
+![3d Viewer](previews/filestab.png)
 
-![File finder](previews/filestab.png)
+![File Finder](previews/3dviewer.png)
 
 Rust desktop viewer for `.uemodel` files ([UEFormat](https://github.com/h4lfheart/UEFormat)).
 
@@ -68,7 +68,7 @@ two parts, the first part's position is kept.
 Parts are placed where their files put them; the app does not move or attach them.
 Materials with the same name in two parts become one material in Blender.
 
-previews/LoadPartsMergeBones.mp4
+![Load Parts](previews/LoadPartsMergeBones.mp4)
 
 ## Bone names and mirroring
 
