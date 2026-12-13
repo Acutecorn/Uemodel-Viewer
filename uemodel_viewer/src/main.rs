@@ -15,6 +15,9 @@ mod settings_tab;
 mod session;
 mod skeleton;
 mod theme;
+mod obj;
+mod fbx;
+mod ucas;
 mod uemodel;
 mod viewport;
 
@@ -58,12 +61,19 @@ struct Part {
 impl Part {
     fn load(path: &Path) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path)?;
-        let is_psk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("psk") || e.eq_ignore_ascii_case("pskx"));
-        let model = if is_psk {
-            psk::parse(&bytes, &path.file_stem().unwrap_or_default().to_string_lossy())?
-        } else {
-            uemodel::parse(&bytes)?
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let model = match ext.as_str() {
+            "psk" | "pskx" => psk::parse(&bytes, &stem)?,
+            "obj" => obj::parse(&bytes, &stem)?,
+            "fbx" => fbx::parse(&bytes, &stem)?,
+            _ => uemodel::parse(&bytes)?,
         };
+        Self::from_model(path, model)
+    }
+
+    /// A part for a model that was read from somewhere other than a plain file.
+    fn from_model(path: &Path, model: uemodel::Model) -> anyhow::Result<Self> {
         let mut names: Vec<(&str, &str)> = Vec::new();
         for section in model.lods.iter().flat_map(|l| &l.sections) {
             if !names.iter().any(|n| n.0 == section.material) {
@@ -83,6 +93,11 @@ impl Part {
             .collect();
         report_materials(path, &slots);
         Ok(Self { path: path.to_owned(), model: Arc::new(model), slots, visible: true, lod: 0, selected: 0 })
+    }
+
+    /// Blender can import only the formats of the finder.
+    fn sendable(&self) -> bool {
+        self.path.extension().is_some_and(|e| ["uemodel", "psk", "pskx"].iter().any(|x| e.eq_ignore_ascii_case(x)))
     }
 
     fn name(&self) -> String {
@@ -385,6 +400,14 @@ struct App {
     blender_status: Option<Result<String, String>>,
     /// Why the selected file has no preview.
     preview_error: Option<String>,
+    /// Containers that were dropped, kept in memory to pick other models later.
+    containers: Vec<Arc<ucas::Container>>,
+    /// The container whose models are being offered.
+    picker: Option<Arc<ucas::Container>>,
+}
+
+fn is_container(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ucas") || e.eq_ignore_ascii_case("utoc"))
 }
 
 impl App {
@@ -392,6 +415,14 @@ impl App {
     fn open(&mut self, paths: &[PathBuf]) {
         // Also on failure, so the error is next to what was asked for.
         self.tab = Tab::Viewer;
+        let (containers, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| is_container(p));
+        for c in &containers {
+            self.open_container(c, false);
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let paths = &paths[..];
         let same = paths.len() == self.scene.parts.len() && paths.iter().all(|p| self.scene.part(p).is_some());
         if same {
             self.scene.fit_requested = true;
@@ -405,8 +436,96 @@ impl App {
         }
     }
 
+    /// Read a container, or take it from memory when it was opened before.
+    fn open_container(&mut self, path: &Path, add: bool) {
+        let cas = path.with_extension("ucas");
+        let container = match self.containers.iter().find(|c| c.path == cas) {
+            Some(c) => c.clone(),
+            None => match ucas::Container::open(path) {
+                Ok(c) => {
+                    let c = Arc::new(c);
+                    console::info(format!("Read {}: {} model(s)", c.title(), c.models.len()));
+                    for s in &c.skipped {
+                        console::warn(format!("{s} is not supported yet"));
+                    }
+                    self.containers.push(c.clone());
+                    c
+                }
+                Err(e) => {
+                    let message = format!("Could not open {}: {e:#}", path.display());
+                    console::error(message.clone());
+                    self.preview_error = Some(message);
+                    return;
+                }
+            },
+        };
+        match container.models.len() {
+            0 => console::error(format!("{} has no skeletal meshes this viewer can read.", container.title())),
+            1 => self.load_container_model(&container, 0, add),
+            _ => self.picker = Some(container),
+        }
+    }
+
+    fn load_container_model(&mut self, container: &ucas::Container, index: usize, add: bool) {
+        let entry = &container.models[index];
+        let path = PathBuf::from(format!("{}#{}", container.path.display(), entry.name));
+        if self.scene.part(&path).is_some() {
+            console::info(format!("{} is already in the viewer.", entry.name));
+            return;
+        }
+        let part = container.load(entry).and_then(|model| Part::from_model(&path, model));
+        match part {
+            Ok(part) if add => {
+                self.current = self.scene.parts.len();
+                self.scene.parts.push(part);
+                self.scene.refresh();
+            }
+            Ok(part) => {
+                self.scene.replace(vec![part]);
+                self.current = 0;
+            }
+            Err(e) => console::error(format!("Could not open {}: {e:#}", entry.name)),
+        }
+    }
+
+    /// The window that asks which model of a container to show.
+    fn picker_window(&mut self, ctx: &egui::Context) {
+        let Some(container) = self.picker.clone() else { return };
+        let mut open = true;
+        let mut choice: Option<(usize, bool)> = None;
+        egui::Window::new(format!("Models in {}", container.title())).open(&mut open).collapsible(false).resizable(true).show(ctx, |ui| {
+            ui.label("Pick the model to show. The file stays loaded, so you can come back for the others.");
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (i, m) in container.models.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.button("Open").on_hover_text("Replace what is shown").clicked() {
+                            choice = Some((i, false));
+                        }
+                        if ui.button("Add").on_hover_text("Show next to what is already in the viewer").clicked() {
+                            choice = Some((i, true));
+                        }
+                        ui.label(&m.name);
+                    });
+                }
+            });
+        });
+        if let Some((i, add)) = choice {
+            self.load_container_model(&container, i, add);
+            self.tab = Tab::Viewer;
+        }
+        if !open {
+            self.picker = None;
+        }
+    }
+
     /// Put these files next to the ones already in the viewer.
     fn add(&mut self, paths: &[PathBuf]) {
+        let (containers, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| is_container(p));
+        for c in &containers {
+            self.open_container(c, true);
+        }
+        let paths = &paths[..];
         let new: Vec<PathBuf> = paths.iter().filter(|p| self.scene.part(p).is_none()).cloned().collect();
         if new.len() < paths.len() {
             console::info("Parts already in the viewer were not added again.".to_owned());
@@ -439,7 +558,14 @@ impl App {
                 merge_now = false;
             }
         }
-        let request: Vec<bridge::Part> = parts.iter().map(|p| p.for_blender()).collect();
+        for p in parts.iter().filter(|p| !p.sendable()) {
+            console::warn(format!("{} was not sent: Blender can only import .uemodel and .pskx files from here.", p.name()));
+        }
+        let request: Vec<bridge::Part> = parts.iter().filter(|p| p.sendable()).map(|p| p.for_blender()).collect();
+        if request.is_empty() {
+            self.blender_status = Some(Err("Nothing to send: OBJ, FBX and container models cannot be sent to Blender.".to_owned()));
+            return;
+        }
         let naming = &self.settings.settings.bones;
         self.blender = Some(bridge::send(ctx.clone(), &request, merge_now, naming.enabled.then_some(naming)));
         self.blender_status = Some(Ok("Sending to Blender…".to_owned()));
@@ -469,7 +595,7 @@ impl App {
     }
 
     fn choose_files() -> Option<Vec<PathBuf>> {
-        rfd::FileDialog::new().add_filter("Models", &["uemodel", "pskx", "psk"]).pick_files()
+        rfd::FileDialog::new().add_filter("Models", &["uemodel", "pskx", "psk", "obj", "fbx", "ucas"]).pick_files()
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -483,6 +609,20 @@ impl App {
                 if let Some(paths) = Self::choose_files() {
                     self.add(&paths);
                 }
+            }
+            if !self.containers.is_empty() {
+                ui.menu_button("Containers", |ui| {
+                    let mut picked = None;
+                    for c in &self.containers {
+                        if ui.button(format!("{} ({} models)", c.title(), c.models.len())).clicked() {
+                            picked = Some(c.clone());
+                            ui.close_menu();
+                        }
+                    }
+                    if picked.is_some() {
+                        self.picker = picked;
+                    }
+                });
             }
             let shown = self.scene.parts.iter().filter(|p| p.visible).count();
             let label = if shown > 1 { format!("Send {shown} parts to Blender") } else { "Send to Blender".to_owned() };
@@ -597,7 +737,7 @@ impl App {
         }
         let first_slot: usize = self.scene.parts.iter().take(self.current).map(|p| p.slots.len()).sum();
         let Some(asset) = self.scene.parts.get_mut(self.current) else {
-            ui.label("Open a .uemodel or .pskx file, or drop one on this window.");
+            ui.label("Open a .uemodel, .pskx, .obj, .fbx or .ucas file, or drop one on this window.");
             return;
         };
         let mut lod_changed = false;
@@ -724,7 +864,7 @@ impl App {
     fn view(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if self.scene.parts.is_empty() {
-            hint(ui, rect, "Drop a .uemodel or .pskx here");
+            hint(ui, rect, "Drop a .uemodel, .pskx, .obj, .fbx or .ucas here");
             return;
         }
         let options = self.view_options();
@@ -795,6 +935,7 @@ impl eframe::App for App {
             self.open(&dropped);
         }
         self.finder.poll(ctx);
+        self.picker_window(ctx);
         if let Some(result) = self.blender.as_ref().and_then(|r| r.try_recv().ok()) {
             self.blender = None;
             match &result {
@@ -966,6 +1107,8 @@ fn main() -> eframe::Result<()> {
                 blender: None,
                 blender_status: None,
                 preview_error: None,
+                containers: Vec::new(),
+                picker: None,
             };
             app.finder.remember(&session.format, &session.hidden_folders);
             app.settings.settings.appearance.apply(&cc.egui_ctx);
