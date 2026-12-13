@@ -1,0 +1,1524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UEModel Web Viewer</title>
+  <style>
+    :root {
+      --bg: #12151c;
+      --card: #1a1e27;
+      --sunk: #0f1218;
+      --view: #0f1218;
+      --border: #252a35;
+      --text: #d6dce6;
+      --muted: #aeb6c4;
+      --accent: #2bc4c4;
+      --accent-soft: rgba(43, 196, 196, 0.16);
+      --font-size: 13px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: var(--font-size);
+      overflow: hidden;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: 310px 1fr;
+      width: 100%;
+      height: 100%;
+    }
+
+    .sidebar {
+      background: var(--bg);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+      overflow-y: auto;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+
+    .card-title {
+      font-weight: 600;
+      color: #fff;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .dropzone {
+      border: 1.5px dashed var(--border);
+      border-radius: 8px;
+      padding: 14px 10px;
+      text-align: center;
+      cursor: pointer;
+      background: var(--sunk);
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .dropzone:hover, .dropzone.dragover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .dropzone small {
+      display: block;
+      color: var(--muted);
+      margin-top: 4px;
+      font-size: 0.9em;
+    }
+
+    label.row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 6px 0;
+      cursor: pointer;
+    }
+
+    select, button, input[type="color"], input[type="range"] {
+      background: var(--sunk);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .btn-row {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 6px;
+    }
+
+    .part-item, .mat-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 6px;
+      border-radius: 6px;
+      background: var(--sunk);
+      border: 1px solid transparent;
+      margin-bottom: 5px;
+    }
+
+    .part-item.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .part-name {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .viewport-wrap {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: var(--view);
+    }
+
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .hud {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(26, 30, 39, 0.88);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      pointer-events: none;
+      max-width: 420px;
+    }
+
+    .hud .meta {
+      color: var(--muted);
+      font-size: 0.9em;
+      margin-top: 2px;
+    }
+
+    .console-log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85em;
+      max-height: 140px;
+      overflow-y: auto;
+      background: var(--sunk);
+      border-radius: 6px;
+      padding: 6px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .log-err {
+      color: #ff7b7b;
+    }
+
+    .log-ok {
+      color: var(--accent);
+    }
+
+    .full-drop-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(18, 21, 28, 0.82);
+      border: 2px dashed var(--accent);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      font-size: 18px;
+      color: #fff;
+      pointer-events: none;
+    }
+
+    .full-drop-overlay.active {
+      display: flex;
+    }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+        "fzstd": "https://cdn.jsdelivr.net/npm/fzstd@0.1.1/+esm"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="fullDrop" class="full-drop-overlay">Drop .uemodel, .psk, .pskx, material .json, or texture files</div>
+
+  <div class="app">
+    <aside class="sidebar">
+      <div class="card">
+        <div class="card-title"><span>UEModel Web Viewer</span></div>
+        <div id="dropzone" class="dropzone">
+          <strong>Drop files or folder here</strong>
+          <small>or click to choose (.uemodel, .psk, .pskx, .json, images)</small>
+        </div>
+        <input id="fileInput" type="file" multiple webkitdirectory style="display:none" />
+        <div class="btn-row">
+          <button id="pickFilesBtn">Choose Files</button>
+          <button id="pickDirBtn">Choose Folder</button>
+          <button id="clearAllBtn">Clear</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Shading &amp; LOD</span></div>
+        <label class="row">
+          <span>Shading</span>
+          <select id="shadingSelect">
+            <option value="0">Textured</option>
+            <option value="1">Solid</option>
+            <option value="2">Normals</option>
+            <option value="3">UV checker</option>
+            <option value="4">Vertex colors</option>
+            <option value="5">Occlusion</option>
+            <option value="6">Roughness</option>
+            <option value="7">Metallic</option>
+          </select>
+        </label>
+        <label class="row">
+          <span>LOD</span>
+          <select id="lodSelect"><option value="0">LOD0</option></select>
+        </label>
+        <label class="row"><input id="optGrid" type="checkbox" checked /> <span>Floor grid</span></label>
+        <label class="row"><input id="optSkeleton" type="checkbox" /> <span>Reference skeleton</span></label>
+        <label class="row"><input id="optWireframe" type="checkbox" /> <span>Wireframe</span></label>
+        <label class="row"><input id="optCull" type="checkbox" /> <span>Cull backfaces</span></label>
+        <label class="row"><input id="optNormalMaps" type="checkbox" checked /> <span>Normal maps</span></label>
+        <label class="row"><input id="optPackedMaps" type="checkbox" checked /> <span>Packed maps (ORM/_P)</span></label>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Parts</span><span id="partCount">0</span></div>
+        <div id="partsList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Materials</span><span id="matCount">0</span></div>
+        <div id="materialsList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Appearance</span></div>
+        <label class="row">
+          <span>Font size</span>
+          <input id="fontSizeInput" type="range" min="11" max="18" value="13" />
+        </label>
+        <label class="row">
+          <span>Viewport BG</span>
+          <input id="bgColorInput" type="color" value="#0f1218" />
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Console</span>
+          <button id="copyLogBtn" style="padding:2px 6px;font-size:0.85em;">Copy</button>
+        </div>
+        <div id="consoleLog" class="console-log">Ready. Drop a .uemodel or .psk/.pskx file to begin.</div>
+      </div>
+    </aside>
+
+    <main class="viewport-wrap">
+      <canvas id="canvas"></canvas>
+      <div class="hud">
+        <div id="hudTitle">No model loaded</div>
+        <div id="hudMeta" class="meta">Left drag: Orbit · Right/Middle/Shift+drag: Pan · Scroll: Zoom · F / Double-click: Reset</div>
+      </div>
+    </main>
+  </div>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { decompress as zstdDecompress } from "fzstd";
+
+    // ---------------- Console & UI State ----------------
+    const logEl = document.getElementById("consoleLog");
+    const logs = [];
+    function logInfo(msg) {
+      logs.push(`[INFO] ${msg}`);
+      renderLogs();
+    }
+    function logWarn(msg) {
+      logs.push(`[WARN] ${msg}`);
+      renderLogs();
+    }
+    function logError(msg) {
+      logs.push(`[ERR]  ${msg}`);
+      renderLogs(true);
+    }
+    function renderLogs(isErr = false) {
+      logEl.innerHTML = logs.map((line) => {
+        const cls = line.startsWith("[ERR]") ? "log-err" : line.startsWith("[INFO]") ? "log-ok" : "";
+        return `<div class="${cls}">${escapeHtml(line)}</div>`;
+      }).join("");
+      logEl.scrollTop = logEl.scrollHeight;
+      if (isErr) logEl.classList.add("log-err");
+    }
+    function escapeHtml(s) {
+      return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "tga", "bmp", "webp"]);
+    const PACKED_SUFFIXES = ["_orm", "_mro", "_mra", "_rma", "_p"];
+
+    // File store keyed by normalized lowercase relative path, plus stems for lookup
+    const droppedFiles = []; // { path: string, lowerPath: string, stem: string, ext: string, file: File }
+    const parts = []; // { id, name, format, relPath, model, lodIndex, visible, sectionHidden: boolean[], textureOverrides: Map }
+    let activePartId = null;
+
+    // ---------------- Binary Reader ----------------
+    class BinReader {
+      constructor(buf, offset = 0, end = buf.byteLength) {
+        this.buf = buf;
+        this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        this.offset = offset;
+        this.end = end;
+      }
+      remaining() { return this.end - this.offset; }
+      isEmpty() { return this.offset >= this.end; }
+      take(n) {
+        if (n < 0 || this.offset + n > this.end) throw new Error("File is truncated or corrupt");
+        const slice = new Uint8Array(this.buf.buffer, this.buf.byteOffset + this.offset, n);
+        this.offset += n;
+        return slice;
+      }
+      subReader(size) {
+        const bytes = this.take(size);
+        return new BinReader(bytes, 0, bytes.byteLength);
+      }
+      u8() { return this.take(1)[0]; }
+      i32() {
+        const v = this.view.getInt32(this.offset, true);
+        this.offset += 4;
+        return v;
+      }
+      u32() {
+        const v = this.view.getUint32(this.offset, true);
+        this.offset += 4;
+        return v;
+      }
+      u16() {
+        const v = this.view.getUint16(this.offset, true);
+        this.offset += 2;
+        return v;
+      }
+      f32() {
+        const v = this.view.getFloat32(this.offset, true);
+        this.offset += 4;
+        return v;
+      }
+      len() {
+        const n = this.i32();
+        if (n < 0) throw new Error("Negative length in file");
+        return n;
+      }
+      string() {
+        const n = this.len();
+        const bytes = this.take(n);
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        return text.replace(/\0+$/, "");
+      }
+      floats(count, tupleSize) {
+        const total = count * tupleSize;
+        const byteLen = total * 4;
+        if (this.offset + byteLen > this.end) throw new Error("Float array out of bounds");
+        const out = new Array(count);
+        let p = this.offset;
+        for (let i = 0; i < count; i++) {
+          const arr = new Array(tupleSize);
+          for (let j = 0; j < tupleSize; j++) {
+            arr[j] = this.view.getFloat32(p, true);
+            p += 4;
+          }
+          out[i] = arr;
+        }
+        this.offset = p;
+        return out;
+      }
+    }
+
+    async function decompressData(method, bytes, expectedSize) {
+      if (expectedSize > (1 << 30)) throw new Error("Uncompressed size is implausibly large");
+      let out;
+      if (method === "GZIP") {
+        if (typeof DecompressionStream !== "undefined") {
+          const ds = new DecompressionStream("gzip");
+          const writer = ds.writable.getWriter();
+          writer.write(bytes);
+          writer.close();
+          const buf = await new Response(ds.readable).arrayBuffer();
+          out = new Uint8Array(buf);
+        } else {
+          throw new Error("GZIP DecompressionStream not supported in this browser");
+        }
+      } else if (method === "ZSTD") {
+        out = zstdDecompress(bytes);
+      } else {
+        throw new Error(`Unknown compression type ${method}`);
+      }
+      if (out.byteLength !== expectedSize) {
+        throw new Error(`Decompressed size (${out.byteLength}) does not match header (${expectedSize})`);
+      }
+      return out;
+    }
+
+    // ---------------- .uemodel Parser (v4..v10) ----------------
+    const LOD_RESTRUCTURE = 4;
+    const MATERIAL_PATH = 6;
+    const ATTRIBUTE_RESTRUCTURE = 10;
+    const LATEST_UEMODEL = 10;
+
+    function finishLod(lod) {
+      const vertCount = lod.positions.length;
+      if (lod.indices.length % 3 !== 0) throw new Error("Index count is not a multiple of 3");
+      for (const idx of lod.indices) {
+        if (idx >= vertCount) throw new Error("Vertex index out of range");
+      }
+      for (const pos of lod.positions) {
+        if (!Number.isFinite(pos[0]) || !Number.isFinite(pos[1]) || !Number.isFinite(pos[2])) {
+          throw new Error("Non-finite vertex position");
+        }
+      }
+      if (lod.normals.length !== vertCount) {
+        lod.normals = smoothNormals(lod.positions, lod.indices);
+      }
+      lod.uvs = lod.uvs.filter((uv) => uv.length === vertCount);
+      lod.colors = lod.colors.filter(([, c]) => c.length === vertCount);
+
+      const total = lod.indices.length;
+      for (const sec of lod.sections) {
+        sec.firstIndex = Math.min(sec.firstIndex, total);
+        sec.indexCount = Math.min(sec.indexCount, total - sec.firstIndex);
+      }
+      if (lod.sections.length === 0) {
+        lod.sections.push({ material: "(no material)", materialPath: "", firstIndex: 0, indexCount: total });
+      }
+    }
+
+    function smoothNormals(positions, indices) {
+      const sums = Array.from({ length: positions.length }, () => [0, 0, 0]);
+      for (let i = 0; i < indices.length; i += 3) {
+        const a = positions[indices[i]];
+        const b = positions[indices[i + 1]];
+        const c = positions[indices[i + 2]];
+        // Unreal is left-handed: outward normal is (c - a) x (b - a)
+        const ca = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        const ba = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        const n = [
+          ca[1] * ba[2] - ca[2] * ba[1],
+          ca[2] * ba[0] - ca[0] * ba[2],
+          ca[0] * ba[1] - ca[1] * ba[0],
+        ];
+        for (const k of [indices[i], indices[i + 1], indices[i + 2]]) {
+          sums[k][0] += n[0];
+          sums[k][1] += n[1];
+          sums[k][2] += n[2];
+        }
+      }
+      return sums.map(([x, y, z]) => {
+        const len = Math.hypot(x, y, z);
+        return len > 0 ? [x / len, y / len, z / len] : [0, 0, 0];
+      });
+    }
+
+    function readLodArray(lod, key, count, r, version) {
+      switch (key) {
+        case "VERTICES":
+          lod.positions = r.floats(count, 3);
+          break;
+        case "NORMALS":
+          lod.normals = r.floats(count, 4).map((n) => [n[1], n[2], n[3]]);
+          break;
+        case "INDICES": {
+          const arr = new Uint32Array(count);
+          for (let i = 0; i < count; i++) arr[i] = r.u32();
+          lod.indices = arr;
+          break;
+        }
+        case "TEXCOORDS":
+          for (let i = 0; i < count; i++) {
+            if (version >= ATTRIBUTE_RESTRUCTURE) r.string();
+            const n = r.len();
+            lod.uvs.push(r.floats(n, 2));
+          }
+          break;
+        case "VERTEXCOLORS":
+          for (let i = 0; i < count; i++) {
+            const name = r.string();
+            const n = r.len();
+            const cols = new Array(n);
+            for (let j = 0; j < n; j++) {
+              const bytes = r.take(4);
+              cols[j] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+            }
+            lod.colors.push([name, cols]);
+          }
+          break;
+        case "MATERIALS":
+          for (let i = 0; i < count; i++) {
+            const material = r.string();
+            const materialPath = version >= MATERIAL_PATH ? r.string() : "";
+            const firstIndex = r.len();
+            const faces = r.len();
+            lod.sections.push({
+              material,
+              materialPath,
+              firstIndex,
+              indexCount: Math.imul(faces, 3),
+            });
+          }
+          break;
+      }
+    }
+
+    function readBones(bones, count, r, version) {
+      for (let i = 0; i < count; i++) {
+        const name = r.string();
+        const parent = r.i32();
+        const position = r.floats(1, 3)[0];
+        const rotation = r.floats(1, 4)[0];
+        const scale = version >= ATTRIBUTE_RESTRUCTURE ? r.floats(1, 3)[0] : [1, 1, 1];
+        bones.push({ name, parent, position, rotation, scale });
+      }
+    }
+
+    function forEachAttribute(r, fn) {
+      const count = r.len();
+      for (let i = 0; i < count; i++) {
+        const name = r.string();
+        const size = r.len();
+        const body = r.subReader(size);
+        fn(name, body);
+      }
+    }
+
+    function forEachChunk(r, fn) {
+      while (!r.isEmpty()) {
+        const name = r.string();
+        const count = r.len();
+        const size = r.len();
+        const body = r.subReader(size);
+        fn(name, count, body);
+      }
+    }
+
+    async function parseUeModel(bytes) {
+      let r = new BinReader(bytes);
+      const magic = new TextDecoder().decode(r.take(8));
+      if (magic !== "UEFORMAT") throw new Error("Not a UEFORMAT file");
+      const kind = r.string();
+      if (kind !== "UEMODEL") throw new Error(`Expected UEMODEL, got ${kind}`);
+      const version = r.u8();
+      if (version < LOD_RESTRUCTURE || version > LATEST_UEMODEL) {
+        throw new Error(`Unsupported UEFormat version ${version}`);
+      }
+      const name = r.string();
+      if (version >= ATTRIBUTE_RESTRUCTURE) r.string(); // object path
+
+      if (r.u8() !== 0) {
+        const method = r.string();
+        const size = r.len();
+        r.i32(); // compressed size
+        const decompressed = await decompressData(method, r.take(r.remaining()), size);
+        r = new BinReader(decompressed);
+      }
+
+      const model = { name, format: `UEFormat v${version}`, lods: [], bones: [] };
+      if (version >= ATTRIBUTE_RESTRUCTURE) {
+        forEachAttribute(r, (key, a) => {
+          if (key === "LODS") {
+            const lodCount = a.len();
+            for (let i = 0; i < lodCount; i++) {
+              const lod = { name: a.string(), positions: [], normals: [], uvs: [], indices: new Uint32Array(0), colors: [], sections: [] };
+              forEachAttribute(a, (k, attrBody) => {
+                const count = attrBody.len();
+                readLodArray(lod, k, count, attrBody, version);
+              });
+              model.lods.push(lod);
+            }
+          } else if (key === "SKELETON") {
+            forEachAttribute(a, (k, skelBody) => {
+              if (k === "BONES") readBones(model.bones, skelBody.len(), skelBody, version);
+            });
+          }
+        });
+      } else {
+        forEachChunk(r, (key, count, c) => {
+          if (key === "LODS") {
+            for (let i = 0; i < count; i++) {
+              const lod = { name: c.string(), positions: [], normals: [], uvs: [], indices: new Uint32Array(0), colors: [], sections: [] };
+              const size = c.len();
+              const body = c.subReader(size);
+              forEachChunk(body, (k, cnt, chunkBody) => readLodArray(lod, k, cnt, chunkBody, version));
+              model.lods.push(lod);
+            }
+          } else if (key === "SKELETON") {
+            forEachChunk(c, (k, cnt, skelBody) => {
+              if (k === "BONES") readBones(model.bones, cnt, skelBody, version);
+            });
+          }
+        });
+      }
+
+      for (const lod of model.lods) finishLod(lod);
+      model.lods = model.lods.filter((l) => l.positions.length > 0 && l.indices.length > 0);
+      if (model.lods.length === 0) throw new Error("The file contains no mesh geometry");
+      return model;
+    }
+
+    // ---------------- ActorX .psk / .pskx Parser ----------------
+    function mirrorY(v) {
+      return [v[0], -v[1], v[2]];
+    }
+
+    function parsePsk(bytes, fileName) {
+      const r = new BinReader(bytes);
+      if (bytes.byteLength < 8 || new TextDecoder().decode(bytes.subarray(0, 8)) !== "ACTRHEAD") {
+        throw new Error("Not a PSK/PSKX file");
+      }
+      const chunks = new Map();
+      while (r.remaining() >= 32) {
+        const headerBytes = r.take(20);
+        const zeroIdx = headerBytes.indexOf(0);
+        const id = new TextDecoder("utf-8", { fatal: false }).decode(headerBytes.subarray(0, zeroIdx >= 0 ? zeroIdx : 20));
+        r.take(4); // typeFlags
+        const size = r.u32();
+        const count = r.u32();
+        const totalBytes = size * count;
+        const data = r.take(totalBytes);
+        chunks.set(id, { size, count, data });
+      }
+
+      const req = (id) => {
+        const c = chunks.get(id);
+        if (!c) throw new Error(`The file has no ${id} chunk`);
+        return c;
+      };
+
+      const pntsChunk = req("PNTS0000");
+      if (pntsChunk.count > 0 && pntsChunk.size < 12) throw new Error("PNTS0000 record too small");
+      const points = [];
+      for (let i = 0; i < pntsChunk.count; i++) {
+        const base = i * pntsChunk.size;
+        const dv = new DataView(pntsChunk.data.buffer, pntsChunk.data.byteOffset + base, 12);
+        points.push(mirrorY([dv.getFloat32(0, true), dv.getFloat32(4, true), dv.getFloat32(8, true)]));
+      }
+
+      const vtxwChunk = req("VTXW0000");
+      if (vtxwChunk.count > 0 && vtxwChunk.size < 12) throw new Error("VTXW0000 record too small");
+      const small = points.length <= 65536;
+      const wedges = [];
+      for (let i = 0; i < vtxwChunk.count; i++) {
+        const base = i * vtxwChunk.size;
+        const dv = new DataView(vtxwChunk.data.buffer, vtxwChunk.data.byteOffset + base, 12);
+        const ptIdx = small ? dv.getUint16(0, true) : dv.getUint32(0, true);
+        if (ptIdx >= points.length) throw new Error("Wedge point index out of range");
+        wedges.push([ptIdx, [dv.getFloat32(4, true), dv.getFloat32(8, true)]]);
+      }
+
+      // Faces reordered for outward winding after Y mirror
+      const faces = [];
+      if (chunks.has("FACE3200")) {
+        const c = chunks.get("FACE3200");
+        if (c.count > 0 && c.size < 13) throw new Error("FACE3200 record too small");
+        for (let i = 0; i < c.count; i++) {
+          const base = i * c.size;
+          const dv = new DataView(c.data.buffer, c.data.byteOffset + base, 13);
+          const mat = c.data[base + 12];
+          faces.push([mat, [dv.getUint32(8, true), dv.getUint32(4, true), dv.getUint32(0, true)]]);
+        }
+      }
+      if (chunks.has("FACE0000")) {
+        const c = chunks.get("FACE0000");
+        if (c.count > 0 && c.size < 7) throw new Error("FACE0000 record too small");
+        for (let i = 0; i < c.count; i++) {
+          const base = i * c.size;
+          const dv = new DataView(c.data.buffer, c.data.byteOffset + base, 7);
+          const mat = c.data[base + 6];
+          faces.push([mat, [dv.getUint16(4, true), dv.getUint16(2, true), dv.getUint16(0, true)]]);
+        }
+      }
+      if (faces.length === 0) throw new Error("The file contains no faces");
+
+      const lod = {
+        name: "LOD0",
+        positions: wedges.map((w) => points[w[0]]),
+        normals: [],
+        uvs: [wedges.map((w) => w[1])],
+        indices: null,
+        colors: [],
+        sections: [],
+      };
+
+      for (let uvIdx = 0; ; uvIdx++) {
+        const c = chunks.get(`EXTRAUVS${uvIdx}`);
+        if (!c) break;
+        const arr = [];
+        for (let i = 0; i < c.count; i++) {
+          const dv = new DataView(c.data.buffer, c.data.byteOffset + i * c.size, 8);
+          arr.push([dv.getFloat32(0, true), dv.getFloat32(4, true)]);
+        }
+        lod.uvs.push(arr);
+      }
+
+      if (chunks.has("VERTEXCOLOR")) {
+        const c = chunks.get("VERTEXCOLOR");
+        const cols = [];
+        for (let i = 0; i < c.count; i++) {
+          const base = i * c.size;
+          cols.push([c.data[base], c.data[base + 1], c.data[base + 2], c.data[base + 3]]);
+        }
+        lod.colors.push(["VERTEXCOLOR", cols]);
+      }
+
+      if (chunks.has("VTXNORMS")) {
+        const c = chunks.get("VTXNORMS");
+        const norms = [];
+        for (let i = 0; i < c.count; i++) {
+          const dv = new DataView(c.data.buffer, c.data.byteOffset + i * c.size, 12);
+          norms.push(mirrorY([dv.getFloat32(0, true), dv.getFloat32(4, true), dv.getFloat32(8, true)]));
+        }
+        if (norms.length === wedges.length) lod.normals = norms;
+        else if (norms.length === points.length) lod.normals = wedges.map((w) => norms[w[0]]);
+      }
+
+      faces.sort((a, b) => a[0] - b[0]);
+      const matNames = [];
+      if (chunks.has("MATT0000")) {
+        const c = chunks.get("MATT0000");
+        for (let i = 0; i < c.count; i++) {
+          const slice = c.data.subarray(i * c.size, i * c.size + Math.min(64, c.size));
+          const z = slice.indexOf(0);
+          matNames.push(new TextDecoder("utf-8", { fatal: false }).decode(slice.subarray(0, z >= 0 ? z : slice.length)).trim());
+        }
+      }
+
+      const idxList = [];
+      for (const [matIdx, corners] of faces) {
+        const matName = matNames[matIdx] ?? `Material ${matIdx}`;
+        const last = lod.sections[lod.sections.length - 1];
+        if (last && last.material === matName) {
+          last.indexCount += 3;
+        } else {
+          lod.sections.push({
+            material: matName,
+            materialPath: "",
+            firstIndex: idxList.length,
+            indexCount: 3,
+          });
+        }
+        idxList.push(corners[0], corners[1], corners[2]);
+      }
+      lod.indices = new Uint32Array(idxList);
+      finishLod(lod);
+
+      const bones = [];
+      if (chunks.has("REFSKELT")) {
+        const c = chunks.get("REFSKELT");
+        for (let i = 0; i < c.count; i++) {
+          const base = i * c.size;
+          const rec = c.data.subarray(base, base + c.size);
+          const nameSlice = rec.subarray(0, 64);
+          const z = nameSlice.indexOf(0);
+          const boneName = new TextDecoder("utf-8", { fatal: false }).decode(nameSlice.subarray(0, z >= 0 ? z : 64)).trimEnd();
+          const dv = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
+          const parent = i === 0 ? -1 : dv.getInt32(72, true);
+          let q = new THREE.Quaternion(dv.getFloat32(76, true), dv.getFloat32(80, true), dv.getFloat32(84, true), dv.getFloat32(88, true));
+          if (i > 0) q.invert();
+          const pos = mirrorY([dv.getFloat32(92, true), dv.getFloat32(96, true), dv.getFloat32(100, true)]);
+          bones.push({
+            name: boneName,
+            parent,
+            position: pos,
+            rotation: [-q.x, q.y, -q.z, q.w],
+            scale: [1, 1, 1],
+          });
+        }
+      }
+
+      return { name: fileName, format: "ActorX PSK", lods: [lod], bones };
+    }
+
+    // ---------------- Material & Texture Matching (assets.rs rules) ----------------
+    function channelsFor(parameter, name) {
+      const p = parameter.toLowerCase();
+      const n = name.toLowerCase();
+      const hasKind = (kind) => n.endsWith(`_${kind}`) || (!n.endsWith("_p") && p.split(/[\s_]/).includes(kind));
+      if (hasKind("orm")) return { occlusion: 0, roughness: 1, metallic: 2 };
+      if (hasKind("mro") || hasKind("mra")) return { occlusion: 2, roughness: 1, metallic: 0 };
+      if (hasKind("rma")) return { occlusion: 2, roughness: 0, metallic: 1 };
+      return { occlusion: null, roughness: 1, metallic: null };
+    }
+
+    function isDetail(parameter, name) {
+      return ["detail", "noise"].some((w) => parameter.includes(w) || name.includes(w));
+    }
+
+    function colorScore(parameter, name) {
+      const ends = (list) => list.some((s) => name.endsWith(s));
+      if (
+        isDetail(parameter, name) ||
+        ends(["_id", "_n", "_nm", "_nrm", "_m", "_mask", "_normal"]) ||
+        PACKED_SUFFIXES.some((s) => name.endsWith(s)) ||
+        ["normal", "mask", "rough", "metal", "specular", "orm"].some((w) => parameter.includes(w))
+      ) return 0;
+      if (["basecolor", "base color", "base_color", "albedo"].some((w) => parameter.includes(w))) return 4;
+      if (["bc", "bca", "alb"].includes(parameter) || ends(["_c", "_d", "_bc", "_cm", "_dif", "_diffuse", "_basecolor", "_albedo", "_alb"])) return 3;
+      if (parameter.includes("diffuse") || ["d", "co"].includes(parameter)) return 2;
+      return (parameter === "c" || parameter.includes("color")) ? 1 : 0;
+    }
+
+    function normalScore(parameter, name) {
+      if (isDetail(parameter, name)) return 0;
+      const byParam = ["n", "nm"].includes(parameter) || ["normal", "nrm"].some((w) => parameter.includes(w));
+      if (["_n", "_nm", "_nrm", "_normal"].some((s) => name.endsWith(s))) return 2 + (byParam ? 1 : 0);
+      return (byParam && !PACKED_SUFFIXES.some((s) => name.endsWith(s))) ? 1 : 0;
+    }
+
+    function packedScore(parameter, name) {
+      if (isDetail(parameter, name)) return 0;
+      if (PACKED_SUFFIXES.some((s) => name.endsWith(s))) return 3;
+      if (parameter.includes("norm") || colorScore(parameter, name) > 1) return 0;
+      if (["orm", "mro", "mra", "rma", "pack"].some((w) => parameter.includes(w)) || parameter === "p" || parameter.startsWith("p (")) return 2;
+      return parameter === "pm_specularmasks" ? 1 : 0;
+    }
+
+    function findImageFile(gamePath, objectName, objectPath) {
+      const fromPath = (objectPath || "").split("/").pop()?.split(".")[0] || "";
+      const fromName = (objectName || "").split("'")[1] || objectName || "";
+      const candidates = [fromPath, fromName].map((s) => s.toLowerCase()).filter(Boolean);
+
+      if (gamePath) {
+        const clean = gamePath.toLowerCase().replace(/^\/+/, "").split(".")[0];
+        const matchByTail = droppedFiles.find((f) => IMAGE_EXTS.has(f.ext) && f.lowerPath.startsWith(clean + "."));
+        if (matchByTail) return matchByTail.file;
+      }
+      for (const cand of candidates) {
+        const found = droppedFiles.find((f) => IMAGE_EXTS.has(f.ext) && f.stem === cand);
+        if (found) return found.file;
+      }
+      return null;
+    }
+
+    function extractTexturesFromJson(root) {
+      const obj = Array.isArray(root) ? root[0] : root;
+      if (!obj || typeof obj !== "object") return { name: "", textures: [], parentPath: "" };
+      const name = typeof obj.Name === "string" ? obj.Name : "";
+      const entries = [];
+      if (obj.Textures && typeof obj.Textures === "object") {
+        for (const [param, val] of Object.entries(obj.Textures)) {
+          if (typeof val === "string") entries.push([param, "", val]);
+          else if (val && typeof val === "object") entries.push([param, val.ObjectName || "", val.ObjectPath || ""]);
+        }
+      }
+      const paramList = obj.Properties?.TextureParameterValues;
+      if (Array.isArray(paramList)) {
+        for (const item of paramList) {
+          if (!item?.ParameterValue || typeof item.ParameterValue !== "object") continue;
+          const pName = item.ParameterInfo?.Name || "Texture";
+          entries.push([pName, item.ParameterValue.ObjectName || "", item.ParameterValue.ObjectPath || ""]);
+        }
+      }
+      const textures = entries.map(([parameter, objectName, objectPath]) => {
+        const texName = (objectPath.split("/").pop()?.split(".")[0] || objectName.split("'")[1] || objectName || parameter);
+        const file = findImageFile(objectPath, objectName, objectPath);
+        return { parameter, name: texName, gamePath: objectPath, file };
+      });
+      const parentPath = obj.Properties?.Parent?.ObjectPath || "";
+      return { name, textures, parentPath };
+    }
+
+    async function resolveMaterialTextures(matName) {
+      const lowerMat = matName.toLowerCase();
+      const jsonEntries = droppedFiles.filter((f) => f.ext === "json");
+      let matchedRoot = null;
+
+      for (const jf of jsonEntries) {
+        try {
+          const text = (await jf.file.text()).replace(/^\uFEFF/, "");
+          const parsed = JSON.parse(text);
+          const root = Array.isArray(parsed) ? parsed[0] : parsed;
+          const candidateName = (typeof root?.Name === "string" ? root.Name : (root?.Textures ? jf.stem : "")).toLowerCase();
+          if (candidateName === lowerMat) {
+            matchedRoot = root;
+            break;
+          }
+        } catch (_) {}
+      }
+
+      if (!matchedRoot) return { colorFile: null, normalFile: null, packedFile: null, channels: { occlusion: null, roughness: 1, metallic: null } };
+
+      const collected = [];
+      let cur = extractTexturesFromJson(matchedRoot);
+      for (let depth = 0; depth < 8 && cur; depth++) {
+        for (const t of cur.textures) {
+          if (!collected.some((existing) => existing.parameter === t.parameter)) collected.push(t);
+        }
+        if (!cur.parentPath) break;
+        const parentStem = cur.parentPath.split("/").pop()?.split(".")[0]?.toLowerCase();
+        const parentFile = jsonEntries.find((f) => f.stem === parentStem);
+        if (!parentFile) break;
+        try {
+          const parsed = JSON.parse((await parentFile.file.text()).replace(/^\uFEFF/, ""));
+          cur = extractTexturesFromJson(parsed);
+        } catch (_) {
+          break;
+        }
+      }
+
+      const matWords = lowerMat.split("_");
+      const pickBest = (scoreFn) => {
+        let best = null;
+        let bestScore = 0;
+        let bestShared = -1;
+        for (const t of collected) {
+          if (!t.file || t.gamePath.toLowerCase().includes("/vfx/")) continue;
+          const s = scoreFn(t.parameter.toLowerCase(), t.name.toLowerCase());
+          if (s <= 0) continue;
+          const shared = t.name.toLowerCase().split("_").filter((w) => !["t", "mi"].includes(w) && matWords.includes(w)).length;
+          if (s > bestScore || (s === bestScore && shared > bestShared)) {
+            best = t;
+            bestScore = s;
+            bestShared = shared;
+          }
+        }
+        return best;
+      };
+
+      const colorTex = pickBest(colorScore);
+      const normalTex = pickBest(normalScore);
+      const packedTex = pickBest(packedScore);
+      const channels = packedTex ? channelsFor(packedTex.parameter, packedTex.name) : { occlusion: null, roughness: 1, metallic: null };
+
+      return {
+        colorFile: colorTex?.file || null,
+        normalFile: normalTex?.file || null,
+        packedFile: packedTex?.file || null,
+        channels,
+      };
+    }
+
+    // ---------------- Three.js Viewport ----------------
+    const canvas = document.getElementById("canvas");
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color("#0f1218");
+
+    const camera = new THREE.PerspectiveCamera(35, canvas.clientWidth / Math.max(1, canvas.clientHeight), 0.1, 100000);
+    camera.position.set(0, 100, 300);
+
+    const controls = new OrbitControls(camera, canvas);
+    controls.enableDamping = true;
+
+    const modelGroup = new THREE.Group();
+    const helperGroup = new THREE.Group();
+    scene.add(modelGroup);
+    scene.add(helperGroup);
+
+    const textureCache = new Map();
+    async function loadThreeTexture(file) {
+      if (!file) return null;
+      const key = `${file.name}_${file.size}_${file.lastModified}`;
+      if (textureCache.has(key)) return textureCache.get(key);
+      const url = URL.createObjectURL(file);
+      const tex = await new Promise((resolve, reject) => {
+        new THREE.TextureLoader().load(url, (t) => {
+          URL.revokeObjectURL(url);
+          t.wrapS = THREE.RepeatWrapping;
+          t.wrapT = THREE.RepeatWrapping;
+          t.needsUpdate = true;
+          resolve(t);
+        }, undefined, (err) => {
+          URL.revokeObjectURL(url);
+          reject(err);
+        });
+      });
+      textureCache.set(key, tex);
+      return tex;
+    }
+
+    function toViewPos(p) {
+      // Unreal (Z-up, left-handed) -> Three.js (Y-up, right-handed)
+      return [p[0], p[2], p[1]];
+    }
+
+    function buildSectionMaterial(mode, sectionOpts, textures, globalOpts) {
+      const { colorTex, normalTex, packedTex, channels } = textures;
+      if (mode === 1) {
+        return new THREE.MeshStandardMaterial({
+          color: 0x8fa3b8,
+          roughness: 0.6,
+          metalness: 0.1,
+          wireframe: globalOpts.wireframe,
+          side: globalOpts.cullBackfaces ? THREE.FrontSide : THREE.DoubleSide,
+        });
+      }
+      if (mode === 2) {
+        return new THREE.MeshNormalMaterial({
+          wireframe: globalOpts.wireframe,
+          side: globalOpts.cullBackfaces ? THREE.FrontSide : THREE.DoubleSide,
+        });
+      }
+      if (mode === 4) {
+        return new THREE.MeshBasicMaterial({
+          vertexColors: true,
+          wireframe: globalOpts.wireframe,
+          side: globalOpts.cullBackfaces ? THREE.FrontSide : THREE.DoubleSide,
+        });
+      }
+
+      const useColor = mode === 0 && colorTex;
+      const useNormal = mode === 0 && globalOpts.normalMaps && normalTex;
+      const usePacked = globalOpts.packedMaps && packedTex;
+
+      const matParams = {
+        wireframe: globalOpts.wireframe,
+        side: globalOpts.cullBackfaces ? THREE.FrontSide : THREE.DoubleSide,
+      };
+
+      if (mode === 3) {
+        // UV checker
+        const data = new Uint8Array([
+          60, 60, 60, 255, 210, 210, 210, 255,
+          210, 210, 210, 255, 60, 60, 60, 255,
+        ]);
+        const checker = new THREE.DataTexture(data, 2, 2, THREE.RGBAFormat);
+        checker.wrapS = THREE.RepeatWrapping;
+        checker.wrapT = THREE.RepeatWrapping;
+        checker.repeat.set(16, 16);
+        checker.magFilter = THREE.NearestFilter;
+        checker.needsUpdate = true;
+        matParams.map = checker;
+        return new THREE.MeshBasicMaterial(matParams);
+      }
+
+      if (mode >= 5 && mode <= 7) {
+        // Occlusion (5), Roughness (6), Metallic (7)
+        const chIndex = mode - 5;
+        const activeCh = chIndex === 0 ? channels.occlusion : chIndex === 1 ? channels.roughness : channels.metallic;
+        if (!usePacked || activeCh === null || activeCh === undefined) {
+          return new THREE.MeshBasicMaterial({ color: new THREE.Color(0.28, 0.12, 0.34), side: matParams.side });
+        }
+        const chName = ["r", "g", "b", "a"][activeCh] || "g";
+        return new THREE.MeshBasicMaterial({
+          map: packedTex,
+          color: 0xffffff,
+          side: matParams.side,
+          onBeforeCompile: (shader) => {
+            shader.fragmentShader = shader.fragmentShader.replace(
+              "#include <map_fragment>",
+              `#ifdef USE_MAP
+                vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+                diffuseColor.rgb = vec3(sampledDiffuseColor.${chName});
+              #endif`
+            );
+          },
+        });
+      }
+
+      // Mode 0: Textured
+      if (useColor) {
+        colorTex.colorSpace = THREE.SRGBColorSpace;
+        matParams.map = colorTex;
+      } else {
+        matParams.color = new THREE.Color(0x9aa6b8);
+      }
+      if (useNormal) {
+        matParams.normalMap = normalTex;
+        matParams.normalScale = new THREE.Vector2(1, -1); // Unreal green channel convention
+      }
+      if (usePacked) {
+        if (channels.occlusion !== null && channels.occlusion !== undefined) {
+          matParams.aoMap = packedTex;
+          matParams.aoMapIntensity = 1.0;
+        }
+        if (channels.roughness !== null && channels.roughness !== undefined) {
+          matParams.roughnessMap = packedTex;
+          matParams.roughness = 1.0;
+        } else {
+          matParams.roughness = 0.6;
+        }
+        if (channels.metallic !== null && channels.metallic !== undefined) {
+          matParams.metalnessMap = packedTex;
+          matParams.metalness = 1.0;
+        } else {
+          matParams.metalness = 0.0;
+        }
+      } else {
+        matParams.roughness = 0.6;
+        matParams.metalness = 0.0;
+      }
+      return new THREE.MeshStandardMaterial(matParams);
+    }
+
+    function getGlobalOptions() {
+      return {
+        shading: Number(document.getElementById("shadingSelect").value),
+        wireframe: document.getElementById("optWireframe").checked,
+        grid: document.getElementById("optGrid").checked,
+        skeleton: document.getElementById("optSkeleton").checked,
+        cullBackfaces: document.getElementById("optCull").checked,
+        normalMaps: document.getElementById("optNormalMaps").checked,
+        packedMaps: document.getElementById("optPackedMaps").checked,
+      };
+    }
+
+    async function rebuildScene(fitCamera = false) {
+      while (modelGroup.children.length > 0) {
+        const child = modelGroup.children.pop();
+        child.geometry?.dispose();
+      }
+      while (helperGroup.children.length > 0) {
+        const child = helperGroup.children.pop();
+        child.geometry?.dispose();
+      }
+
+      const globalOpts = getGlobalOptions();
+      const bbox = new THREE.Box3();
+      let totalVerts = 0;
+      let totalTris = 0;
+
+      for (const part of parts) {
+        if (!part.visible) continue;
+        const lod = part.model.lods[Math.min(part.lodIndex, part.model.lods.length - 1)];
+        if (!lod) continue;
+
+        const posArr = new Float32Array(lod.positions.length * 3);
+        const normArr = new Float32Array(lod.normals.length * 3);
+        const uvSource = lod.uvs[0] || lod.positions.map(() => [0, 0]);
+        const uvArr = new Float32Array(uvSource.length * 2);
+        const colSource = lod.colors[0]?.[1];
+        const colArr = new Float32Array(lod.positions.length * 3);
+
+        for (let i = 0; i < lod.positions.length; i++) {
+          const vp = toViewPos(lod.positions[i]);
+          posArr[i * 3] = vp[0];
+          posArr[i * 3 + 1] = vp[1];
+          posArr[i * 3 + 2] = vp[2];
+
+          const vn = toViewPos(lod.normals[i] || [0, 0, 1]);
+          const nLen = Math.hypot(vn[0], vn[1], vn[2]) || 1;
+          normArr[i * 3] = vn[0] / nLen;
+          normArr[i * 3 + 1] = vn[1] / nLen;
+          normArr[i * 3 + 2] = vn[2] / nLen;
+
+          const uv = uvSource[i] || [0, 0];
+          uvArr[i * 2] = uv[0];
+          uvArr[i * 2 + 1] = uv[1];
+
+          const c = colSource ? colSource[i] : [255, 255, 255, 255];
+          colArr[i * 3] = c[0] / 255;
+          colArr[i * 3 + 1] = c[1] / 255;
+          colArr[i * 3 + 2] = c[2] / 255;
+        }
+
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(posArr, 3));
+        geo.setAttribute("normal", new THREE.BufferAttribute(normArr, 3));
+        geo.setAttribute("uv", new THREE.BufferAttribute(uvArr, 2));
+        geo.setAttribute("uv1", new THREE.BufferAttribute(uvArr, 2));
+        geo.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
+        geo.setIndex(new THREE.BufferAttribute(lod.indices, 1));
+
+        const materials = [];
+        for (let sIdx = 0; sIdx < lod.sections.length; sIdx++) {
+          const sec = lod.sections[sIdx];
+          if (part.sectionHidden[sIdx]) {
+            geo.addGroup(sec.firstIndex, 0, materials.length);
+            materials.push(new THREE.MeshBasicMaterial({ visible: false }));
+            continue;
+          }
+          const matched = await resolveMaterialTextures(sec.material);
+          const colorTex = await loadThreeTexture(matched.colorFile);
+          const normalTex = await loadThreeTexture(matched.normalFile);
+          const packedTex = await loadThreeTexture(matched.packedFile);
+
+          geo.addGroup(sec.firstIndex, sec.indexCount, materials.length);
+          materials.push(buildSectionMaterial(globalOpts.shading, sec, { colorTex, normalTex, packedTex, channels: matched.channels }, globalOpts));
+          totalTris += Math.floor(sec.indexCount / 3);
+        }
+
+        totalVerts += lod.positions.length;
+        const mesh = new THREE.Mesh(geo, materials);
+        modelGroup.add(mesh);
+        bbox.expandByObject(mesh);
+
+        if (globalOpts.skeleton && part.model.bones.length > 0) {
+          const worldBones = [];
+          const bonePts = [];
+          for (const b of part.model.bones) {
+            const p = new THREE.Vector3(...b.position);
+            const q = new THREE.Quaternion(...b.rotation).normalize();
+            const s = new THREE.Vector3(...b.scale);
+            let wp, wq, ws;
+            if (b.parent >= 0 && worldBones[b.parent]) {
+              const parent = worldBones[b.parent];
+              wp = p.clone().multiply(parent.scale).applyQuaternion(parent.quat).add(parent.pos);
+              wq = parent.quat.clone().multiply(q);
+              ws = parent.scale.clone().multiply(s);
+            } else {
+              wp = p;
+              wq = q;
+              ws = s;
+            }
+            worldBones.push({ pos: wp, quat: wq, scale: ws });
+            if (b.parent >= 0 && worldBones[b.parent]) {
+              const pv = toViewPos(worldBones[b.parent].pos.toArray());
+              const cv = toViewPos(wp.toArray());
+              bonePts.push(...pv, ...cv);
+            }
+          }
+          if (bonePts.length > 0) {
+            const bGeo = new THREE.BufferGeometry();
+            bGeo.setAttribute("position", new THREE.Float32BufferAttribute(bonePts, 3));
+            const bMat = new THREE.LineBasicMaterial({ color: 0xffbf33 });
+            helperGroup.add(new THREE.LineSegments(bGeo, bMat));
+          }
+        }
+      }
+
+      if (!bbox.isEmpty()) {
+        if (globalOpts.grid) {
+          const size = new THREE.Vector3();
+          bbox.getSize(size);
+          const center = new THREE.Vector3();
+          bbox.getCenter(center);
+          const gridSize = Math.max(size.x, size.z, 10) * 1.5;
+          const grid = new THREE.GridHelper(gridSize, 20, 0x2bc4c4, 0x252a35);
+          grid.position.set(center.x, bbox.min.y, center.z);
+          helperGroup.add(grid);
+        }
+        if (fitCamera) {
+          const center = new THREE.Vector3();
+          bbox.getCenter(center);
+          const sphere = bbox.getBoundingSphere(new THREE.Sphere());
+          const radius = Math.max(sphere.radius, 1);
+          const dist = radius / Math.sin((35 * Math.PI) / 360) * 1.25;
+          camera.position.set(center.x, center.y + radius * 0.25, center.z + dist);
+          controls.target.copy(center);
+          controls.update();
+        }
+      }
+
+      const activePart = parts.find((p) => p.id === activePartId) || parts[0];
+      document.getElementById("hudTitle").textContent = activePart ? `${activePart.model.name || activePart.name} (${activePart.format})` : "No model loaded";
+      document.getElementById("hudMeta").textContent = parts.length > 0
+        ? `Parts: ${parts.length} · Vertices: ${totalVerts.toLocaleString()} · Triangles: ${totalTris.toLocaleString()} · Bones: ${activePart?.model.bones.length ?? 0}`
+        : "Left drag: Orbit · Right/Middle/Shift+drag: Pan · Scroll: Zoom · F / Double-click: Reset";
+    }
+
+    function renderSidebarLists() {
+      const partsList = document.getElementById("partsList");
+      const matList = document.getElementById("materialsList");
+      document.getElementById("partCount").textContent = String(parts.length);
+
+      if (!activePartId && parts.length > 0) activePartId = parts[0].id;
+      const activePart = parts.find((p) => p.id === activePartId) || null;
+
+      // Sync LOD selector
+      const lodSelect = document.getElementById("lodSelect");
+      lodSelect.innerHTML = "";
+      if (activePart) {
+        activePart.model.lods.forEach((lod, idx) => {
+          const opt = document.createElement("option");
+          opt.value = String(idx);
+          opt.textContent = lod.name || `LOD${idx}`;
+          lodSelect.appendChild(opt);
+        });
+        lodSelect.value = String(Math.min(activePart.lodIndex, activePart.model.lods.length - 1));
+      } else {
+        lodSelect.innerHTML = `<option value="0">LOD0</option>`;
+      }
+
+      partsList.innerHTML = "";
+      for (const part of parts) {
+        const row = document.createElement("div");
+        row.className = `part-item ${part.id === activePart?.id ? "active" : ""}`;
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = part.visible;
+        cb.addEventListener("change", () => {
+          part.visible = cb.checked;
+          rebuildScene(false);
+        });
+        const span = document.createElement("span");
+        span.className = "part-name";
+        span.textContent = part.name;
+        span.addEventListener("click", () => {
+          activePartId = part.id;
+          renderSidebarLists();
+          rebuildScene(false);
+        });
+        const delBtn = document.createElement("button");
+        delBtn.textContent = "×";
+        delBtn.style.padding = "1px 6px";
+        delBtn.addEventListener("click", () => {
+          const idx = parts.findIndex((p) => p.id === part.id);
+          if (idx >= 0) parts.splice(idx, 1);
+          if (activePartId === part.id) activePartId = parts[0]?.id || null;
+          renderSidebarLists();
+          rebuildScene(true);
+        });
+        row.append(cb, span, delBtn);
+        partsList.appendChild(row);
+      }
+
+      matList.innerHTML = "";
+      const lod = activePart?.model.lods[Math.min(activePart.lodIndex, activePart.model.lods.length - 1)];
+      const sections = lod?.sections || [];
+      document.getElementById("matCount").textContent = String(sections.length);
+      sections.forEach((sec, idx) => {
+        const row = document.createElement("div");
+        row.className = "mat-item";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = !activePart.sectionHidden[idx];
+        cb.addEventListener("change", () => {
+          activePart.sectionHidden[idx] = !cb.checked;
+          rebuildScene(false);
+        });
+        const label = document.createElement("span");
+        label.className = "part-name";
+        label.title = sec.material;
+        label.textContent = sec.material;
+        row.append(cb, label);
+        matList.appendChild(row);
+      });
+    }
+
+    async function ingestFiles(fileList) {
+      const modelFiles = [];
+      for (const file of fileList) {
+        const relPath = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
+        const lowerPath = relPath.toLowerCase();
+        const ext = file.name.split(".").pop()?.toLowerCase() || "";
+        const stem = file.name.replace(/\.[^.]+$/, "").toLowerCase();
+
+        const existingIdx = droppedFiles.findIndex((d) => d.lowerPath === lowerPath);
+        const entry = { path: relPath, lowerPath, stem, ext, file };
+        if (existingIdx >= 0) droppedFiles[existingIdx] = entry;
+        else droppedFiles.push(entry);
+
+        if (ext === "uemodel" || ext === "psk" || ext === "pskx") {
+          modelFiles.push(entry);
+        }
+      }
+
+      if (modelFiles.length > 0) {
+        for (const mf of modelFiles) {
+          try {
+            const bytes = new Uint8Array(await mf.file.arrayBuffer());
+            const model = mf.ext === "uemodel" ? await parseUeModel(bytes) : parsePsk(bytes, mf.file.name);
+            const part = {
+              id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              name: mf.file.name,
+              format: model.format,
+              relPath: mf.path,
+              model,
+              lodIndex: 0,
+              visible: true,
+              sectionHidden: model.lods[0]?.sections.map(() => false) || [],
+            };
+            parts.push(part);
+            activePartId = part.id;
+            logInfo(`Loaded ${mf.file.name} (${model.format}, ${model.lods.length} LOD(s), ${model.bones.length} bones)`);
+          } catch (err) {
+            logError(`${mf.file.name}: ${err.message || err}`);
+          }
+        }
+        renderSidebarLists();
+        await rebuildScene(true);
+      } else if (droppedFiles.length > 0) {
+        logInfo(`Indexed ${fileList.length} support file(s) (.json / textures). Refreshing materials...`);
+        await rebuildScene(false);
+      }
+    }
+
+    // ---------------- Events ----------------
+    const dropzone = document.getElementById("dropzone");
+    const fullDrop = document.getElementById("fullDrop");
+    const fileInput = document.getElementById("fileInput");
+
+    dropzone.addEventListener("click", () => {
+      fileInput.removeAttribute("webkitdirectory");
+      fileInput.click();
+    });
+    document.getElementById("pickFilesBtn").addEventListener("click", () => {
+      fileInput.removeAttribute("webkitdirectory");
+      fileInput.click();
+    });
+    document.getElementById("pickDirBtn").addEventListener("click", () => {
+      fileInput.setAttribute("webkitdirectory", "");
+      fileInput.click();
+    });
+    fileInput.addEventListener("change", async () => {
+      if (fileInput.files?.length) {
+        await ingestFiles(Array.from(fileInput.files));
+        fileInput.value = "";
+      }
+    });
+
+    window.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      fullDrop.classList.add("active");
+    });
+    window.addEventListener("dragleave", (e) => {
+      if (e.relatedTarget === null) fullDrop.classList.remove("active");
+    });
+    window.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      fullDrop.classList.remove("active");
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length > 0) await ingestFiles(files);
+    });
+
+    document.getElementById("clearAllBtn").addEventListener("click", async () => {
+      parts.length = 0;
+      droppedFiles.length = 0;
+      activePartId = null;
+      renderSidebarLists();
+      await rebuildScene(true);
+      logInfo("Cleared loaded models and files.");
+    });
+
+    for (const id of ["shadingSelect", "optGrid", "optSkeleton", "optWireframe", "optCull", "optNormalMaps", "optPackedMaps"]) {
+      document.getElementById(id).addEventListener("change", () => rebuildScene(false));
+    }
+
+    document.getElementById("lodSelect").addEventListener("change", (e) => {
+      const activePart = parts.find((p) => p.id === activePartId);
+      if (!activePart) return;
+      activePart.lodIndex = Number(e.target.value);
+      activePart.sectionHidden = activePart.model.lods[activePart.lodIndex]?.sections.map(() => false) || [];
+      renderSidebarLists();
+      rebuildScene(false);
+    });
+
+    document.getElementById("fontSizeInput").addEventListener("input", (e) => {
+      document.documentElement.style.setProperty("--font-size", `${e.target.value}px`);
+    });
+
+    document.getElementById("bgColorInput").addEventListener("input", (e) => {
+      scene.background = new THREE.Color(e.target.value);
+      document.documentElement.style.setProperty("--view", e.target.value);
+    });
+
+    document.getElementById("copyLogBtn").addEventListener("click", () => {
+      navigator.clipboard?.writeText(logs.join("\n"));
+    });
+
+    canvas.addEventListener("dblclick", () => rebuildScene(true));
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "f" || e.key === "F") rebuildScene(true);
+    });
+
+    window.addEventListener("resize", () => {
+      const w = canvas.clientWidth;
+      const h = Math.max(1, canvas.clientHeight);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>
