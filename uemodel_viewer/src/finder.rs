@@ -586,6 +586,27 @@ impl Finder {
                 ui.separator();
                 self.folder_menu(ui);
                 ui.separator();
+                // The date columns are hidden while the preview is open, so the
+                // order can always be changed here too.
+                ui.label("Sort by:");
+                let mut sort = None;
+                egui::ComboBox::from_id_salt("sort_by").selected_text(COLUMNS.iter().find(|c| c.0 == self.sort_column).map_or("", |c| c.1)).show_ui(ui, |ui| {
+                    for (column, label) in COLUMNS {
+                        if ui.selectable_label(self.sort_column == column, label).clicked() {
+                            sort = Some((column, self.sort_ascending));
+                        }
+                    }
+                });
+                let (arrow, hint) = if self.sort_ascending { ("⏶", "Ascending: A to Z, oldest first") } else { ("⏷", "Descending: Z to A, newest first") };
+                if ui.button(arrow).on_hover_text(hint).clicked() {
+                    sort = Some((self.sort_column, !self.sort_ascending));
+                }
+                if let Some((column, ascending)) = sort {
+                    self.sort_column = column;
+                    self.sort_ascending = ascending;
+                    self.refresh_sort();
+                }
+                ui.separator();
                 ui.checkbox(&mut self.favorites_only, "★ Favorites only");
                 let tags = self.library.all_tags();
                 if self.tag_filter.as_ref().is_some_and(|t| !tags.contains(t)) {
