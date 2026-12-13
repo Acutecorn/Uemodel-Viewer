@@ -249,7 +249,7 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Model> {
     }
     ensure!(!mesh_geometry.is_empty(), "the FBX file has no meshes");
 
-    let is_bone = |id: i64| models.get(&id).is_some_and(|m| matches!(m.str(2), Some("LimbNode") | Some("Root")));
+    let is_bone = |id: i64| models.get(&id).is_some_and(|m| matches!(m.str(2), Some("LimbNode") | Some("Limb") | Some("Root")));
     let local = |id: i64| models.get(&id).map_or(DMat4::IDENTITY, |m| local_matrix(m));
     let global = |mut id: i64| {
         let mut m = DMat4::IDENTITY;
