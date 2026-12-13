@@ -16,6 +16,7 @@ mod session;
 mod skeleton;
 mod theme;
 mod obj;
+mod remesh;
 mod fbx;
 mod ucas;
 mod uemodel;
@@ -64,6 +65,7 @@ impl Part {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let model = match ext.as_str() {
+            _ if remesh::is_mesh(&bytes) => remesh::parse(&bytes, stem.split('.').next().unwrap_or(&stem))?,
             "psk" | "pskx" => psk::parse(&bytes, &stem)?,
             "obj" => obj::parse(&bytes, &stem)?,
             "fbx" => fbx::parse(&bytes, &stem)?,
@@ -595,7 +597,10 @@ impl App {
     }
 
     fn choose_files() -> Option<Vec<PathBuf>> {
-        rfd::FileDialog::new().add_filter("Models", &["uemodel", "pskx", "psk", "obj", "fbx", "ucas"]).pick_files()
+        rfd::FileDialog::new()
+            .add_filter("Models", &["uemodel", "pskx", "psk", "obj", "fbx", "ucas"])
+            .add_filter("RE Engine mesh", &["1902042334", "1808312334", "1808282334"])
+            .pick_files()
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
