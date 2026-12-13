@@ -9,6 +9,7 @@ use std::{
 
 pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "tga", "bmp", "webp"];
 
+#[derive(Clone)]
 pub struct TextureRef {
     pub parameter: String,
     pub name: String,
@@ -16,6 +17,7 @@ pub struct TextureRef {
     pub path: Option<PathBuf>,
 }
 
+#[derive(Clone)]
 pub struct Material {
     pub json: PathBuf,
     pub textures: Vec<TextureRef>,

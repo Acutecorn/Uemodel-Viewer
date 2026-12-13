@@ -20,11 +20,13 @@ pub struct Appearance {
     pub text: Option<Rgb>,
     pub background: Option<Rgb>,
     pub highlight: Option<Rgb>,
+    /// The flat dark-teal design: side bar, cards and a teal accent.
+    pub modern: bool,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None }
+        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None, modern: true }
     }
 }
 
@@ -57,6 +59,66 @@ fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
     Color32::from_rgb(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()))
 }
 
+/// Buttons and boxes get an outline and a fill that set them apart from the
+/// background, and react when the mouse is over them.
+fn pop_out(visuals: &mut egui::Visuals) {
+    let background = visuals.panel_fill;
+    let fg = if visuals.dark_mode { Color32::WHITE } else { Color32::BLACK };
+    let widgets = &mut visuals.widgets;
+    let rounding = egui::CornerRadius::same(5);
+    for (widget, fill, line) in [(&mut widgets.inactive, 0.14, 0.4), (&mut widgets.hovered, 0.26, 0.75), (&mut widgets.active, 0.34, 0.9)] {
+        widget.weak_bg_fill = mix(background, fg, fill);
+        widget.bg_fill = mix(background, fg, fill);
+        widget.bg_stroke = egui::Stroke::new(1.0_f32, mix(background, fg, line));
+        widget.corner_radius = rounding;
+    }
+    widgets.hovered.expansion = 1.0;
+    // Text boxes are sunk below the surface, with the same outline.
+    visuals.extreme_bg_color = mix(background, if visuals.dark_mode { Color32::BLACK } else { Color32::WHITE }, 0.6);
+}
+
+pub const TEAL: Color32 = Color32::from_rgb(43, 196, 196);
+const NAVY: Color32 = Color32::from_rgb(18, 21, 28);
+
+/// The modern design's colors. Flat fills only, so it costs nothing to draw.
+fn modern_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    let card = Color32::from_rgb(26, 30, 39);
+    v.panel_fill = NAVY;
+    v.window_fill = card;
+    v.faint_bg_color = card;
+    v.extreme_bg_color = Color32::from_rgb(15, 18, 24);
+    v.window_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(37, 42, 53));
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    v.selection.bg_fill = Color32::from_rgb(23, 50, 58);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, TEAL);
+    v.hyperlink_color = TEAL;
+    let w = &mut v.widgets;
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(37, 42, 53));
+    w.noninteractive.fg_stroke.color = Color32::from_rgb(174, 182, 196);
+    w.inactive.fg_stroke.color = Color32::from_rgb(214, 220, 230);
+    w.hovered.fg_stroke.color = Color32::WHITE;
+    w.active.fg_stroke.color = Color32::WHITE;
+    v
+}
+
+/// Rounder corners, and a teal outline under the mouse.
+fn round_and_tint(visuals: &mut egui::Visuals, teal_hover: bool) {
+    let widgets = &mut visuals.widgets;
+    for widget in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+        widget.corner_radius = egui::CornerRadius::same(7);
+    }
+    if teal_hover {
+        widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, TEAL);
+        widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, TEAL);
+        widgets.hovered.bg_fill = Color32::from_rgb(36, 56, 64);
+        widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 56, 64);
+        widgets.active.bg_fill = Color32::from_rgb(30, 80, 86);
+        widgets.active.weak_bg_fill = Color32::from_rgb(30, 80, 86);
+    }
+}
+
 impl Appearance {
     fn style(&self, theme: Theme) -> egui::Style {
         let mut style = theme.default_style();
@@ -69,6 +131,10 @@ impl Appearance {
         // Buttons and boxes grow with their text.
         style.spacing.interact_size.y *= scale.max(1.0);
         style.spacing.icon_width *= scale.max(1.0);
+
+        if self.modern && self.background.is_none() {
+            style.visuals = modern_visuals();
+        }
 
         if let Some(background) = self.background.map(color) {
             let fg = readable_on(background);
@@ -85,6 +151,11 @@ impl Appearance {
             }
             widgets.noninteractive.bg_stroke.color = shade(0.2);
             style.visuals = visuals;
+        }
+
+        pop_out(&mut style.visuals);
+        if self.modern {
+            round_and_tint(&mut style.visuals, self.background.is_none());
         }
 
         if let Some(highlight) = self.highlight.map(color) {
@@ -118,6 +189,7 @@ impl Appearance {
     pub fn view_background(&self) -> [f32; 3] {
         match self.background {
             Some(rgb) => rgb.map(|c| f32::from(c) / 255.0 * 0.85),
+            None if self.modern => [0.059, 0.071, 0.094],
             None => [0.105, 0.115, 0.13],
         }
     }

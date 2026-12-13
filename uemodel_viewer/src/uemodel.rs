@@ -43,6 +43,7 @@ pub struct Section {
 }
 
 pub struct Bone {
+    pub name: String,
     pub parent: i32,
     /// Relative to the parent bone.
     pub position: [f32; 3],
@@ -265,12 +266,12 @@ fn read_lod_array(lod: &mut Lod, key: &str, count: usize, r: &mut Reader, versio
 
 fn read_bones(bones: &mut Vec<Bone>, count: usize, r: &mut Reader, version: u8) -> Result<()> {
     for _ in 0..count {
-        r.string()?; // bone name
+        let name = r.string()?;
         let parent = r.i32()?;
         let position = r.floats::<3>(1)?[0];
         let rotation = r.floats::<4>(1)?[0];
         let scale = if version >= ATTRIBUTE_RESTRUCTURE { r.floats::<3>(1)?[0] } else { [1.0; 3] };
-        bones.push(Bone { parent, position, rotation, scale });
+        bones.push(Bone { name, parent, position, rotation, scale });
     }
     Ok(())
 }

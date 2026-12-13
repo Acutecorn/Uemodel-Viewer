@@ -28,7 +28,7 @@ impl SettingsTab {
         self.save();
     }
 
-    fn save(&mut self) {
+    pub fn save(&mut self) {
         self.message = Some(match self.settings.save() {
             Ok(()) => Ok("Saved.".to_owned()),
             Err(e) => Err(format!("Could not save the settings: {e:#}")),
@@ -69,6 +69,10 @@ impl SettingsTab {
         self.appearance(ui);
 
         ui.add_space(16.0);
+        ui.heading("Bone names for mirroring");
+        self.bone_naming(ui);
+
+        ui.add_space(16.0);
         ui.heading("Open model files with this app");
         self.associations(ui);
 
@@ -87,6 +91,9 @@ impl SettingsTab {
         let look = &mut self.settings.appearance;
         let visuals = ui.visuals().clone();
         egui::Grid::new("appearance").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("Modern design");
+            ui.checkbox(&mut look.modern, "Side bar, cards and a teal accent").on_hover_text("Turn off for the plain classic look");
+            ui.end_row();
             ui.label("Font size");
             ui.horizontal(|ui| {
                 if ui.button(" − ").clicked() {
@@ -107,7 +114,7 @@ impl SettingsTab {
             ui.label("The font color is too close to the app color, so it is not being used.");
         }
         if ui.button("Reset appearance").clicked() {
-            *look = Appearance::default();
+            *look = Appearance { modern: look.modern, ..Appearance::default() };
         }
 
         if *look != before {
@@ -115,6 +122,34 @@ impl SettingsTab {
             self.unsaved = true;
         }
         if self.unsaved && !ui.input(|i| i.pointer.any_down()) {
+            self.unsaved = false;
+            self.save();
+        }
+    }
+
+    fn bone_naming(&mut self, ui: &mut egui::Ui) {
+        ui.label("Bones that start with one of these are renamed the way Blender wants for mirroring: Bip001-L-Hand becomes Hand.L, and Bip001-R-Hand becomes Hand.R.");
+        let before = self.settings.bones.clone();
+        let naming = &mut self.settings.bones;
+        ui.checkbox(&mut naming.enabled, "Rename bones (also switched in the Viewer toolbar)");
+        ui.add_enabled(naming.enabled, egui::Checkbox::new(&mut naming.align_axes, "Also match left/right bone axes (Blender)"))
+            .on_hover_text("Rotates the right bones to mirror the left ones, so that X mirror posing also mirrors the Y and Z rotations.");
+        egui::Grid::new("bone_naming").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+            ui.label("Left prefix");
+            ui.add(egui::TextEdit::singleline(&mut naming.left_prefix).margin(egui::vec2(6.0, 4.0)));
+            ui.end_row();
+            ui.label("Right prefix");
+            ui.add(egui::TextEdit::singleline(&mut naming.right_prefix).margin(egui::vec2(6.0, 4.0)));
+            ui.end_row();
+        });
+        if ui.button("Reset prefixes").clicked() {
+            let enabled = naming.enabled;
+            *naming = crate::bonenames::BoneNaming { enabled, ..Default::default() };
+        }
+        if self.settings.bones != before {
+            self.unsaved = true;
+        }
+        if self.unsaved && !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none()) {
             self.unsaved = false;
             self.save();
         }
