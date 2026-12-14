@@ -9,6 +9,7 @@ mod bridge;
 mod console;
 mod finder;
 mod library;
+mod pak;
 mod psk;
 mod settings;
 mod settings_tab;
