@@ -12,7 +12,10 @@
 
 use crate::uemodel::{finish_lod, Bone, Lod, Model, Section};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 const MAGIC: &[u8; 16] = b"-==--==--==--==-";
 const FLAG_ENCRYPTED: u8 = 2;
@@ -51,6 +54,10 @@ pub struct Container {
     pub models: Vec<ModelEntry>,
     /// Packages that look like meshes but could not be offered.
     pub skipped: Vec<String>,
+    /// Texture packages by the global import index other packages use for them.
+    textures: HashMap<u64, usize>,
+    /// The same for material instances.
+    materials_by_import: HashMap<u64, usize>,
 }
 
 struct Cur<'a> {
@@ -86,7 +93,7 @@ impl<'a> Cur<'a> {
     /// A count that must fit in what is left of the data.
     fn count(&mut self, item: usize) -> Result<usize> {
         let n = self.i32()?;
-        ensure!(n >= 0 && (n as usize).saturating_mul(item.max(1)) <= self.d.len() - self.p, "bad array size");
+        ensure!(n >= 0 && (n as usize).saturating_mul(item.max(1)) <= self.d.len() - self.p, "bad array size {n} at {} (item {item}, left {})", self.p, self.d.len() - self.p);
         Ok(n as usize)
     }
     fn fstring(&mut self) -> Result<String> {
@@ -231,7 +238,13 @@ impl Toc {
 struct Header {
     names: Vec<String>,
     export_data: usize,
-    exports: Vec<(u64, u64)>,
+    /// (serial offset, size, name) of each export.
+    exports: Vec<(u64, u64, String)>,
+    /// The package import map: one object index per imported object.
+    imports: Vec<u64>,
+    /// The global import index of the first export, which is how other
+    /// packages refer to it.
+    first_global: u64,
 }
 
 fn read_header(d: &[u8]) -> Result<Header> {
@@ -240,7 +253,7 @@ fn read_header(d: &[u8]) -> Result<Header> {
     let _names_size = c.u32()?;
     let _hash_off = c.u32()?;
     let hash_size = c.u32()? as usize;
-    let _import = c.u32()?;
+    let import_map = c.u32()? as usize;
     let export_map = c.u32()? as usize;
     let bundles = c.u32()? as usize;
     let graph = c.u32()? as usize;
@@ -265,11 +278,18 @@ fn read_header(d: &[u8]) -> Result<Header> {
     ensure!(bundles >= export_map && (bundles - export_map) % 72 == 0, "unexpected export table");
     let mut e = Cur::new(d, export_map);
     let mut exports = Vec::new();
-    for _ in 0..(bundles - export_map) / 72 {
+    let mut first_global = u64::MAX;
+    for i in 0..(bundles - export_map) / 72 {
         let b = e.take(72)?;
-        exports.push((le(&b[0..8]), le(&b[8..16])));
+        let n = names.get((le(&b[16..20]) & 0x3fff_ffff) as usize).cloned().unwrap_or_default();
+        exports.push((le(&b[0..8]), le(&b[8..16]), n));
+        if i == 0 {
+            first_global = le(&b[56..64]);
+        }
     }
-    Ok(Header { names, export_data: graph + graph_size, exports })
+    ensure!(import_map <= export_map && (export_map - import_map) % 8 == 0 && export_map <= d.len(), "unexpected import table");
+    let imports = d[import_map..export_map].chunks_exact(8).map(le).collect();
+    Ok(Header { names, export_data: graph + graph_size, exports, imports, first_global })
 }
 
 /// Read the name of the export; numbers add a suffix as Unreal does.
@@ -333,11 +353,23 @@ fn bulk<'a>(c: &mut Cur<'a>) -> Result<(usize, usize, &'a [u8])> {
     Ok((size, count, c.take(size.checked_mul(count).ok_or_else(|| anyhow!("bad bulk array"))?)?))
 }
 
-fn parse_skeletal(d: &[u8], name: &str) -> Result<Model> {
+/// `resolve` turns the global import index of a material into the path of
+/// its package inside the container (empty when it is not in there).
+fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Result<Model> {
     let h = read_header(d)?;
-    let (_, size) = *h.exports.first().ok_or_else(|| anyhow!("package has no exports"))?;
-    let end = (h.export_data as u64 + size).min(d.len() as u64) as usize;
-    let mut c = Cur::new(&d[..end], h.export_data);
+    // Packages with morph targets list those first; the mesh is the export
+    // named like the package. Serial offsets are relative to the first export.
+    let first = h.exports.first().ok_or_else(|| anyhow!("package has no exports"))?.0;
+    let (offset, size, _) = h
+        .exports
+        .iter()
+        .find(|e| e.2.eq_ignore_ascii_case(name))
+        .or_else(|| h.exports.iter().max_by_key(|e| e.1))
+        .ok_or_else(|| anyhow!("package has no exports"))?;
+    let start = h.export_data as u64 + offset.saturating_sub(first);
+    ensure!(start <= d.len() as u64, "the mesh export lies outside the package");
+    let end = (start + size).min(d.len() as u64) as usize;
+    let mut c = Cur::new(&d[..end], start as usize);
     skip_properties(&mut c, &h.names)?;
     c.i32()?; // has object guid
     let strip = [c.u8()?, c.u8()?];
@@ -347,8 +379,9 @@ fn parse_skeletal(d: &[u8], name: &str) -> Result<Model> {
     let count = c.count(8)?;
     let mut slots = Vec::new();
     for _ in 0..count {
-        c.i32()?; // material interface
-        slots.push(fname(&mut c, &h.names)?);
+        let interface = c.i32()?;
+        let path = if interface < 0 { h.imports.get((-(interface as i64) - 1) as usize).map(|&i| resolve(i)).unwrap_or_default() } else { String::new() };
+        slots.push((fname(&mut c, &h.names)?, path));
         if c.i32()? != 0 {
             fname(&mut c, &h.names)?;
         }
@@ -509,14 +542,165 @@ fn parse_skeletal(d: &[u8], name: &str) -> Result<Model> {
         ensure!(s.first + s.triangles * 3 <= lod.indices.len(), "section is outside the index buffer");
         ensure!(s.base + s.vertices <= vertex_count, "section is outside the vertex buffer");
         lod.sections.push(Section {
-            material: slots.get(s.material).cloned().unwrap_or_else(|| format!("Material {}", s.material)),
-            material_path: String::new(),
+            material: slots.get(s.material).map(|s| s.0.clone()).unwrap_or_else(|| format!("Material {}", s.material)),
+            material_path: slots.get(s.material).map(|s| s.1.clone()).unwrap_or_default(),
             first_index: s.first,
             index_count: s.triangles * 3,
         });
     }
     finish_lod(&mut lod)?;
     Ok(Model { name: name.to_owned(), format: "Unreal container".into(), lods: vec![lod], bones })
+}
+
+
+/// One tagged property header.
+struct Tag {
+    name: String,
+    kind: String,
+    size: usize,
+}
+
+/// Read a property header; `None` at the end of the list.
+fn read_tag(c: &mut Cur, names: &[String]) -> Result<Option<Tag>> {
+    let name = fname(c, names)?;
+    if name == "None" {
+        return Ok(None);
+    }
+    let kind = fname(c, names)?;
+    let size = c.i32()?;
+    c.i32()?;
+    ensure!(size >= 0, "bad property size");
+    match kind.as_str() {
+        "StructProperty" => {
+            fname(c, names)?;
+            c.take(16)?;
+        }
+        "BoolProperty" => {
+            c.u8()?;
+        }
+        "ByteProperty" | "EnumProperty" | "ArrayProperty" => {
+            fname(c, names)?;
+        }
+        "SetProperty" | "MapProperty" => {
+            fname(c, names)?;
+            fname(c, names)?;
+        }
+        _ => {}
+    }
+    if c.u8()? != 0 {
+        c.take(16)?;
+    }
+    Ok(Some(Tag { name, kind, size: size as usize }))
+}
+
+/// The textures a material instance sets: (parameter name, global import
+/// index of the texture).
+fn parse_material_textures(d: &[u8]) -> Result<Vec<(String, u64)>> {
+    let h = read_header(d)?;
+    let mut c = Cur::new(d, h.export_data);
+    let mut out = Vec::new();
+    while let Some(tag) = read_tag(&mut c, &h.names)? {
+        let value = c.take(tag.size)?;
+        if tag.name != "TextureParameterValues" || tag.kind != "ArrayProperty" {
+            continue;
+        }
+        let mut a = Cur::new(value, 0);
+        let count = a.count(1)?;
+        if count == 0 {
+            continue;
+        }
+        // The array carries one header for all its structs.
+        fname(&mut a, &h.names)?;
+        fname(&mut a, &h.names)?;
+        a.take(8)?;
+        fname(&mut a, &h.names)?;
+        a.take(16)?;
+        if a.u8()? != 0 {
+            a.take(16)?;
+        }
+        for _ in 0..count {
+            let (mut parameter, mut object) = (String::new(), 0);
+            while let Some(t) = read_tag(&mut a, &h.names)? {
+                let v = a.take(t.size)?;
+                match (t.name.as_str(), t.kind.as_str()) {
+                    ("ParameterInfo", "StructProperty") => {
+                        let mut s = Cur::new(v, 0);
+                        while let Some(inner) = read_tag(&mut s, &h.names)? {
+                            let iv = s.take(inner.size)?;
+                            if inner.name == "Name" && inner.kind == "NameProperty" {
+                                parameter = fname(&mut Cur::new(iv, 0), &h.names)?;
+                            }
+                        }
+                    }
+                    ("ParameterValue", "ObjectProperty") => object = Cur::new(v, 0).i32()?,
+                    _ => {}
+                }
+            }
+            // Negative object indices point into the import map.
+            if object < 0 {
+                if let Some(&import) = h.imports.get((-(object as i64) - 1) as usize) {
+                    out.push((parameter, import));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Where a cooked texture keeps its top mip.
+enum Mip {
+    Inline(Vec<u8>),
+    /// (offset, length) in the package's bulk data.
+    Bulk(u64, u64),
+}
+
+struct TextureHeader {
+    format: String,
+    width: usize,
+    height: usize,
+    mip: Mip,
+}
+
+fn parse_texture(d: &[u8]) -> Result<TextureHeader> {
+    let h = read_header(d)?;
+    let mut c = Cur::new(d, h.export_data);
+    while read_tag(&mut c, &h.names)?.map(|t| c.take(t.size)).transpose()?.is_some() {}
+    if c.i32()? != 0 {
+        c.take(16)?;
+    }
+    c.take(4)?; // strip flags of UTexture and UTexture2D
+    ensure!(c.i32()? != 0, "the texture is not cooked");
+    let format = fname(&mut c, &h.names)?;
+    c.take(8)?; // offset of the data after the platform data
+    let (width, height, packed) = (c.i32()?, c.i32()?, c.u32()?);
+    c.fstring()?;
+    if packed & 0x4000_0000 != 0 {
+        c.take(8)?;
+    }
+    c.i32()?;
+    ensure!(c.i32()? > 0, "the texture has no mips");
+    // Only the first (largest) mip is read.
+    ensure!(c.i32()? != 0, "the texture mips are not cooked");
+    let flags = c.u32()?;
+    let (count, size) = if flags & 0x2000 != 0 {
+        let v = c.take(16)?;
+        (le(&v[..8]), le(&v[8..]))
+    } else {
+        let v = c.take(8)?;
+        (le(&v[..4]), le(&v[4..]))
+    };
+    let offset = le(c.take(8)?);
+    ensure!(flags & 0x2 == 0, "the texture is compressed with zlib in the bulk data");
+    let _ = size;
+    let mip = if flags & 0x100 != 0 {
+        Mip::Bulk(offset, count)
+    } else {
+        Mip::Inline(c.take(count as usize)?.to_vec())
+    };
+    let (w, hgt) = (c.i32()?, c.i32()?);
+    ensure!(w > 0 && hgt > 0 && w as i64 * hgt as i64 <= 1 << 28, "bad texture size");
+    let _ = (width, height);
+    Ok(TextureHeader { format, width: w as usize, height: hgt as usize, mip })
 }
 
 impl Container {
@@ -527,7 +711,7 @@ impl Container {
         let toc_bytes = std::fs::read(&toc_path).with_context(|| format!("the table of contents {} is needed next to the .ucas", toc_path.display()))?;
         let toc = parse_toc(&toc_bytes)?;
         let data = std::fs::read(&cas_path).with_context(|| format!("could not read {}", cas_path.display()))?;
-        let mut container = Self { path: cas_path, data, toc, models: Vec::new(), skipped: Vec::new() };
+        let mut container = Self { path: cas_path, data, toc, models: Vec::new(), skipped: Vec::new(), textures: HashMap::new(), materials_by_import: HashMap::new() };
         container.find_models();
         Ok(container)
     }
@@ -535,6 +719,8 @@ impl Container {
     fn find_models(&mut self) {
         let mut found = Vec::new();
         let mut skipped = Vec::new();
+        let mut textures = HashMap::new();
+        let mut material_instances = HashMap::new();
         for (file, chunk) in &self.toc.files {
             let Some(stem) = file.strip_suffix(".uasset").or_else(|| file.strip_suffix(".umap")) else { continue };
             if self.toc.chunk_types.get(*chunk) != Some(&CHUNK_EXPORT_BUNDLE) {
@@ -549,8 +735,14 @@ impl Container {
                 found.push(ModelEntry { name: stem.to_owned(), chunk: *chunk });
             } else if has("StaticMesh") && has("Default__StaticMesh") {
                 skipped.push(format!("{stem} (static mesh)"));
+            } else if has("MaterialInstanceConstant") && has("Default__MaterialInstanceConstant") {
+                material_instances.insert(header.first_global, *chunk);
+            } else if has("Texture2D") && has("Default__Texture2D") {
+                textures.insert(header.first_global, *chunk);
             }
         }
+        self.textures = textures;
+        self.materials_by_import = material_instances;
         found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         self.models = found;
         self.skipped = skipped;
@@ -560,7 +752,90 @@ impl Container {
         let &(_, length) = self.toc.chunks.get(entry.chunk).ok_or_else(|| anyhow!("no such model"))?;
         let bytes = self.toc.read(&self.data, entry.chunk, 0, length)?;
         let name = entry.name.rsplit('/').next().unwrap_or(&entry.name);
-        parse_skeletal(&bytes, name).with_context(|| format!("could not read {}", entry.name))
+        parse_skeletal(&bytes, name, &|import| self.materials_by_import.get(&import).and_then(|&chunk| self.file_of(chunk)).map(|f| f.trim_end_matches(".uasset").to_owned()).unwrap_or_default()).with_context(|| format!("could not read {}", entry.name))
+    }
+
+
+    fn file_of(&self, chunk: usize) -> Option<&str> {
+        self.toc.files.iter().find(|(_, c)| *c == chunk).map(|(f, _)| f.as_str())
+    }
+
+    fn chunk_bytes(&self, chunk: usize) -> Result<Vec<u8>> {
+        let &(_, length) = self.toc.chunks.get(chunk).ok_or_else(|| anyhow!("no such chunk"))?;
+        self.toc.read(&self.data, chunk, 0, length)
+    }
+
+    /// The top mip of a texture package as RGBA8: (width, height, pixels).
+    fn decode_texture(&self, chunk: usize) -> Result<(usize, usize, Vec<u8>)> {
+        let package = self.chunk_bytes(chunk)?;
+        let t = parse_texture(&package)?;
+        let data = match t.mip {
+            Mip::Inline(bytes) => bytes,
+            Mip::Bulk(offset, length) => {
+                let file = self.file_of(chunk).ok_or_else(|| anyhow!("texture has no file name"))?;
+                let bulk_file = format!("{}.ubulk", file.rsplit_once('.').map_or(file, |f| f.0));
+                let bulk_chunk = self.toc.files.iter().find(|(f, _)| *f == bulk_file).map(|(_, c)| *c).ok_or_else(|| anyhow!("{bulk_file} is missing from the container"))?;
+                let (_, total) = *self.toc.chunks.get(bulk_chunk).ok_or_else(|| anyhow!("bad bulk chunk"))?;
+                ensure!(offset.checked_add(length).is_some_and(|e| e <= total), "texture data lies outside its bulk file");
+                self.toc.read(&self.data, bulk_chunk, offset, length)?
+            }
+        };
+        let pixels = crate::texdec::to_rgba(&t.format, t.width, t.height, &data)?;
+        Ok((t.width, t.height, pixels))
+    }
+
+    /// The materials of the container that belong to the given mesh slots
+    /// (name, material path), with their textures decoded to PNG files in
+    /// `cache`. Textures that are not in the container (the game's own) are
+    /// left out. Failures are reported through `log`.
+    pub fn materials(&self, wanted: &[(&str, &str)], cache: &Path, log: &dyn Fn(String)) -> HashMap<String, crate::assets::Material> {
+        let mut out = HashMap::new();
+        let stem_of = |path: &str| path.rsplit('/').next().and_then(|f| f.split('.').next()).unwrap_or("").to_lowercase();
+        for &(name, path) in wanted {
+            let candidates = [name.to_lowercase(), stem_of(path)];
+            let found = self.toc.files.iter().find(|(file, chunk)| {
+                self.toc.chunk_types.get(*chunk) == Some(&CHUNK_EXPORT_BUNDLE)
+                    && file.ends_with(".uasset")
+                    && file.rsplit('/').next().and_then(|f| f.strip_suffix(".uasset")).is_some_and(|s| candidates.iter().any(|c| c == &s.to_lowercase()))
+                    && !self.models.iter().any(|m| self.toc.files.iter().any(|(f, c)| *c == m.chunk && f == file))
+            });
+            let Some((file, chunk)) = found else { continue };
+            let textures = match self.chunk_bytes(*chunk).and_then(|b| parse_material_textures(&b)) {
+                Ok(t) => t,
+                Err(e) => {
+                    log(format!("Could not read material {file}: {e:#}"));
+                    continue;
+                }
+            };
+            let mut refs = Vec::new();
+            for (parameter, import) in textures {
+                let Some(&tex_chunk) = self.textures.get(&import) else { continue };
+                let Some(tex_file) = self.file_of(tex_chunk) else { continue };
+                let tex_name = tex_file.trim_end_matches(".uasset");
+                let png = cache.join(format!("{}.png", tex_name.replace('/', "__")));
+                if !png.is_file() {
+                    let saved = self.decode_texture(tex_chunk).and_then(|(w, h, px)| {
+                        std::fs::create_dir_all(cache)?;
+                        let mut buf = Vec::new();
+                        let enc = image::codecs::png::PngEncoder::new_with_quality(&mut buf, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
+                        image::ImageEncoder::write_image(enc, &px, w as u32, h as u32, image::ExtendedColorType::Rgba8)?;
+                        std::fs::write(&png, buf)?;
+                        Ok(())
+                    });
+                    if let Err(e) = saved {
+                        log(format!("Could not read texture {tex_file}: {e:#}"));
+                        continue;
+                    }
+                }
+                let leaf = tex_name.rsplit('/').next().unwrap_or(tex_name);
+                // Several packs name the texture file after its channels only.
+                let leaf = if leaf.len() <= 3 { tex_name.replace('/', "_") } else { leaf.to_owned() };
+                refs.push(crate::assets::TextureRef { parameter, name: leaf, game_path: format!("/{tex_name}"), path: Some(png) });
+            }
+            let json = PathBuf::from(format!("{}#{}", self.path.display(), file));
+            out.insert(name.to_lowercase(), crate::assets::Material { json, textures: refs });
+        }
+        out
     }
 
     /// The name shown for the container.
@@ -596,5 +871,30 @@ mod tests {
         assert_eq!(lod.positions.len(), lod.normals.len());
         assert!(!m.bones.is_empty());
         println!("{}: {} verts, {} indices, {} sections, {} bones", m.name, lod.positions.len(), lod.indices.len(), lod.sections.len(), m.bones.len());
+    }
+
+    #[test]
+    fn reads_textures_if_provided() {
+        let Ok(path) = std::env::var("UCAS_TEXTURES") else { return };
+        let c = Container::open(Path::new(&path)).unwrap();
+        let cache = std::env::temp_dir().join("uemodel_viewer_test_textures");
+        let mut slots = Vec::new();
+        for m in &c.models {
+            let model = match c.load(m) { Ok(m) => m, Err(e) => { println!("LOADERR {e:?}"); continue } };
+            for s in model.lods[0].sections.iter() {
+                slots.push((s.material.clone(), s.material_path.clone()));
+            }
+        }
+        slots.sort();
+        slots.dedup();
+        let wanted: Vec<(&str, &str)> = slots.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        println!("slots: {wanted:?}");
+        let found = c.materials(&wanted, &cache, &|m| println!("LOG {m}"));
+        for (k, m) in &found {
+            for t in &m.textures {
+                println!("{k}: {} = {} -> {:?}", t.parameter, t.name, t.path);
+            }
+        }
+        assert!(!found.is_empty());
     }
 }

@@ -18,6 +18,7 @@ mod theme;
 mod obj;
 mod remesh;
 mod fbx;
+mod texdec;
 mod ucas;
 mod uemodel;
 mod viewport;
@@ -76,13 +77,22 @@ impl Part {
 
     /// A part for a model that was read from somewhere other than a plain file.
     fn from_model(path: &Path, model: uemodel::Model) -> anyhow::Result<Self> {
+        Self::from_model_with(path, model, None)
+    }
+
+    /// Like `from_model`, with the materials already known (those of a
+    /// container) instead of searched for next to the file.
+    fn from_model_with(path: &Path, model: uemodel::Model, known: Option<&dyn Fn(&[(&str, &str)]) -> std::collections::HashMap<String, Material>>) -> anyhow::Result<Self> {
         let mut names: Vec<(&str, &str)> = Vec::new();
         for section in model.lods.iter().flat_map(|l| &l.sections) {
             if !names.iter().any(|n| n.0 == section.material) {
                 names.push((&section.material, &section.material_path));
             }
         }
-        let mut found = assets::find_materials(path, &names);
+        let mut found = match known {
+            Some(f) => f(&names),
+            None => assets::find_materials(path, &names),
+        };
         let slots: Vec<Slot> = names
             .iter()
             .map(|&(name, _)| {
@@ -126,6 +136,14 @@ impl Part {
     fn slot_index(&self, material: &str) -> usize {
         self.slots.iter().position(|s| s.name == material).unwrap_or(0)
     }
+}
+
+/// Where the textures of a container are unpacked to, one folder per
+/// version of the file.
+fn container_cache(container: &ucas::Container) -> PathBuf {
+    let size = std::fs::metadata(&container.path).map(|m| m.len()).unwrap_or(0);
+    let name = container.path.file_stem().unwrap_or_default().to_string_lossy().replace(|c: char| !c.is_alphanumeric(), "_");
+    std::env::temp_dir().join("uemodel_viewer_cache").join(format!("{name}_{size}"))
 }
 
 /// Explain in the console why a part might show up without textures.
@@ -475,7 +493,9 @@ impl App {
             console::info(format!("{} is already in the viewer.", entry.name));
             return;
         }
-        let part = container.load(entry).and_then(|model| Part::from_model(&path, model));
+        let cache = container_cache(container);
+        let materials = |names: &[(&str, &str)]| container.materials(names, &cache, &|m| console::warn(m));
+        let part = container.load(entry).and_then(|model| Part::from_model_with(&path, model, Some(&materials)));
         match part {
             Ok(part) if add => {
                 self.current = self.scene.parts.len();
