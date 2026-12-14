@@ -204,6 +204,31 @@ fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// A few games (Black Myth: Wukong, for one) write one extra byte in front of
+/// the copy of the entry header that precedes each file, which makes the data
+/// start one byte later than the index says. Find it by comparing the header
+/// copy at the entry position with the values stored in the index.
+fn entry_pad(file: &mut File, files: &[FileEntry], version: u32) -> u64 {
+    if version < 10 {
+        return 0;
+    }
+    let mut score = [0u32; 2];
+    for f in files.iter().filter(|f| !f.encrypted && f.size > 0).take(16) {
+        for (i, pad) in [0u64, 1u64].into_iter().enumerate() {
+            let Some(at) = f.offset.checked_add(pad) else { continue };
+            let Ok(b) = read_at(file, at, 32) else { continue };
+            let compressed = i64::from_le_bytes(b[8..16].try_into().expect("8 bytes"));
+            let uncompressed = i64::from_le_bytes(b[16..24].try_into().expect("8 bytes"));
+            let method = u32::from_le_bytes(b[24..28].try_into().expect("4 bytes")) as usize;
+            let expected = if f.method == 0 { f.uncompressed } else { f.compressed };
+            if method == f.method && uncompressed == f.uncompressed as i64 && compressed == expected as i64 {
+                score[i] += 1;
+            }
+        }
+    }
+    if score[1] > score[0] { 1 } else { 0 }
+}
+
 fn footer_bytes<'a>(tail: &'a [u8], at: usize, offset: usize, len: usize) -> Result<&'a [u8]> {
     let start = at.checked_add(offset).ok_or_else(|| anyhow!("the pak footer is truncated"))?;
     let end = start.checked_add(len).ok_or_else(|| anyhow!("the pak footer is truncated"))?;
@@ -239,9 +264,22 @@ fn read_footer(file: &mut File, len: u64) -> Result<Footer> {
 fn parse_footer(tail: &[u8], at: usize, magic_pos: u64, len: u64) -> Result<Footer> {
     let version = u32::from_le_bytes(footer_bytes(tail, at, 4, 4)?.try_into()?);
     ensure!((1..=11).contains(&version), "pak version {version} is not supported");
+    // Most paks put the index position right after the version, but some
+    // tools write an extra 16-bit field there, so try the known sizes.
+    let extras: &[usize] = if version >= 8 { &[0, 2, 4, 6, 8] } else { &[0] };
+    let mut last_error = None;
+    for &extra in extras {
+        match parse_footer_fields(tail, at, magic_pos, len, version, extra) {
+            Ok(footer) => return Ok(footer),
+            Err(e) => last_error = Some(e),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("not an Unreal pak file (bad footer)")))
+}
 
-    let index_offset = i64::from_le_bytes(footer_bytes(tail, at, 8, 8)?.try_into()?);
-    let index_size = i64::from_le_bytes(footer_bytes(tail, at, 16, 8)?.try_into()?);
+fn parse_footer_fields(tail: &[u8], at: usize, magic_pos: u64, len: u64, version: u32, extra: usize) -> Result<Footer> {
+    let index_offset = i64::from_le_bytes(footer_bytes(tail, at, 8 + extra, 8)?.try_into()?);
+    let index_size = i64::from_le_bytes(footer_bytes(tail, at, 16 + extra, 8)?.try_into()?);
     ensure!(index_offset >= 0 && index_size > 0, "the pak footer has a bad index position");
     let (index_offset, index_size) = (index_offset as u64, index_size as u64);
     let index_end = index_offset.checked_add(index_size).ok_or_else(|| anyhow!("the pak footer has a bad index size"))?;
@@ -252,7 +290,9 @@ fn parse_footer(tail: &[u8], at: usize, magic_pos: u64, len: u64) -> Result<Foot
     // The key GUID and encrypted-index flag sit in front of the magic, so they
     // do not change this length.
     let rest = len.checked_sub(magic_pos).and_then(|r| r.checked_sub(44)).ok_or_else(|| anyhow!("the pak footer is truncated"))?;
+    ensure!(rest >= extra as u64, "the pak footer is truncated");
     let (methods, method_count, frozen) = if version >= 8 {
+        let rest = rest - extra as u64;
         // Version 9 writes the frozen flag, but some tools leave it out.
         let frozen_len = if version == 9 && rest % METHOD_NAME_LEN as u64 == 1 { 1 } else { 0 };
         let names_bytes = rest - frozen_len;
@@ -261,7 +301,7 @@ fn parse_footer(tail: &[u8], at: usize, magic_pos: u64, len: u64) -> Result<Foot
         ensure!(count <= 8, "unexpected number of compression methods");
         let mut methods = vec!["none".to_owned()];
         for i in 0..count {
-            let raw = footer_bytes(tail, at, 44 + i * METHOD_NAME_LEN, METHOD_NAME_LEN)?;
+            let raw = footer_bytes(tail, at, 44 + extra + i * METHOD_NAME_LEN, METHOD_NAME_LEN)?;
             let end = raw.iter().position(|&b| b == 0).unwrap_or(METHOD_NAME_LEN);
             let name = String::from_utf8_lossy(&raw[..end]).trim().to_owned();
             // A false magic inside the index would be followed by binary garbage.
@@ -269,7 +309,7 @@ fn parse_footer(tail: &[u8], at: usize, magic_pos: u64, len: u64) -> Result<Foot
             methods.push(name);
         }
         ensure!(methods.iter().skip(1).any(|m| !m.is_empty()), "the pak footer names no compression methods");
-        let frozen = if frozen_len == 1 { footer_bytes(tail, at, 44 + count * METHOD_NAME_LEN, 1)?[0] != 0 } else { false };
+        let frozen = if frozen_len == 1 { footer_bytes(tail, at, 44 + extra + count * METHOD_NAME_LEN, 1)?[0] != 0 } else { false };
         (methods, count, frozen)
     } else {
         ensure!(rest == 0, "unexpected pak footer layout");
@@ -506,6 +546,20 @@ impl Container {
         } else {
             parse_legacy_index(&index, &footer)?
         };
+        // The entry header copied in front of the data can be one byte longer
+        // than the index says; shift the data offsets to match.
+        let pad = entry_pad(&mut file, &files, footer.version);
+        if pad > 0 {
+            for f in &mut files {
+                f.header += pad;
+                if footer.version >= 5 {
+                    for b in &mut f.blocks {
+                        b.start += pad;
+                        b.end += pad;
+                    }
+                }
+            }
+        }
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         let by_name: HashMap<String, usize> = files.iter().enumerate().map(|(i, f)| (f.name.to_lowercase(), i)).collect();
         Ok(Self { path: path.to_owned(), mount, version: footer.version, files, file: Mutex::new(file), methods: footer.methods, by_name })
@@ -625,6 +679,27 @@ mod tests {
         // Read one stored file so the footer, index and data offset are all used.
         if let Some(entry) = c.files.iter().find(|f| !f.is_compressed() && f.size > 0) {
             assert_eq!(c.read(entry).unwrap().len() as u64, entry.size);
+        }
+    }
+
+    #[test]
+    fn dumps_files_if_provided() {
+        let Ok(path) = std::env::var("PAK_DUMP") else { return };
+        let c = Container::open(Path::new(&path)).unwrap();
+        let dir = std::env::temp_dir().join("pakdump");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in &c.files {
+            print!("{} {} {} {:?}", f.name, f.size, f.compressed_size(), c.methods.get(f.method));
+            match c.read(f) {
+                Ok(b) => {
+                    println!(" -> {} bytes", b.len());
+                    if f.name.ends_with(".uasset") || f.name.ends_with(".uexp") {
+                        let n = f.name.trim_start_matches("../../../").replace('/', "__");
+                        std::fs::write(dir.join(n), b).unwrap();
+                    }
+                }
+                Err(e) => println!(" FAIL {e:#}"),
+            }
         }
     }
 }
