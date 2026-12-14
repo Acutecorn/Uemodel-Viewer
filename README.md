@@ -1,4 +1,4 @@
-# UEModel Previewer
+# UEModel Viewer
 
 # Disclaimer: This app was made using Claude
 
