@@ -1,0 +1,437 @@
+//! Materials and textures of RE Engine meshes.
+//!
+//! A `.mesh` only names its materials. The `.mdf2` file next to it lists, for
+//! each material, the `.tex` files it uses, and this module reads that list,
+//! finds the textures on disk and decodes them to PNG files the viewer can
+//! load. Layouts follow the Noesis plugin by alphaZomega.
+
+use crate::assets::{Material, TextureRef};
+use anyhow::{anyhow, bail, ensure, Result};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+fn u16_at(d: &[u8], p: usize) -> Result<usize> {
+    d.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or_else(|| anyhow!("file ends early"))
+}
+fn u32_at(d: &[u8], p: usize) -> Result<usize> {
+    d.get(p..p + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(|| anyhow!("file ends early"))
+}
+fn u64_at(d: &[u8], p: usize) -> Result<usize> {
+    let b = d.get(p..p + 8).ok_or_else(|| anyhow!("file ends early"))?;
+    Ok(u64::from_le_bytes(b.try_into().unwrap()).min(usize::MAX as u64 / 2) as usize)
+}
+
+/// A zero terminated UTF-16 string.
+fn wide(d: &[u8], mut p: usize) -> Result<String> {
+    let mut out = String::new();
+    loop {
+        let c = u16_at(d, p)?;
+        if c == 0 {
+            return Ok(out);
+        }
+        out.push(char::from_u32(c as u32).unwrap_or('?'));
+        p += 2;
+        ensure!(out.len() < 1024, "string is too long");
+    }
+}
+
+pub struct MdfMaterial {
+    pub name: String,
+    /// (texture type such as `BaseMetalMap`, path such as `escape/x_albm.tex`)
+    pub textures: Vec<(String, String)>,
+}
+
+/// The `.mdf2.N` number picks the layout: 10 and 11 are Resident Evil 2 and
+/// Devil May Cry 5, 13 is Resident Evil 3, 19 to 23 are the later games.
+pub fn parse_mdf(d: &[u8], version: u32) -> Result<Vec<MdfMaterial>> {
+    ensure!(d.starts_with(b"MDF\0"), "not an MDF file");
+    let (record, tex_stride) = match version {
+        0..=11 => (64, 0x18),
+        12..=18 => (64, 0x20),
+        19..=30 => (80, 0x20),
+        _ => bail!("material files of version {version} are not supported"),
+    };
+    let count = u16_at(d, 6)?;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let r = 16 + i * record;
+        let name = wide(d, u64_at(d, r)?)?;
+        let tex_count = u32_at(d, r + 20)?;
+        // Versions 19+ have 8 more bytes before the shader type.
+        let skip = if record == 80 { 8 } else { 0 };
+        let tex_header = u64_at(d, r + 40 + skip)?;
+        ensure!(tex_count < 512, "implausible texture count");
+        let mut textures = Vec::new();
+        for j in 0..tex_count {
+            let t = tex_header + j * tex_stride;
+            textures.push((wide(d, u64_at(d, t)?)?, wide(d, u64_at(d, t + 16)?)?.replace('@', "")));
+        }
+        out.push(MdfMaterial { name, textures });
+    }
+    Ok(out)
+}
+
+pub struct Tex {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Decode the top mip of a `.tex` file.
+pub fn read_tex(d: &[u8]) -> Result<Tex> {
+    ensure!(d.starts_with(b"TEX\0"), "not a TEX file");
+    let version = u32_at(d, 4)?;
+    let (width, height) = (u16_at(d, 8)?, u16_at(d, 10)?);
+    let version = match version {
+        190_820_018 => 10,
+        143_221_013 => 36,
+        v => v,
+    };
+    let (images, mips, extra) = if version > 27 {
+        (d.get(14).copied().unwrap_or(0) as usize, d.get(15).copied().unwrap_or(0) as usize / 16, 8)
+    } else {
+        (d.get(15).copied().unwrap_or(0) as usize, d.get(14).copied().unwrap_or(0) as usize, 0)
+    };
+    ensure!(images > 0 && mips > 0, "the texture has no images");
+    let format = u32_at(d, 16)?;
+    let table = 0x20 + extra;
+    let (offset, pitch, size) = (u64_at(d, table)?, u32_at(d, table + 8)?, u32_at(d, table + 12)?);
+    let data = d.get(offset..offset.checked_add(size).ok_or_else(|| anyhow!("bad offset"))?).ok_or_else(|| anyhow!("the pixel data is not in the file (streamed texture?)"))?;
+    let (name, block) = match format {
+        71 | 72 => ("PF_DXT1", Some(8)),
+        77 | 78 => ("PF_DXT5", Some(16)),
+        80 | 81 => ("PF_BC4", Some(8)),
+        83 | 84 => ("PF_BC5", Some(16)),
+        98 | 99 => ("PF_BC7", Some(16)),
+        28 | 29 => ("PF_R8G8B8A8", None),
+        87 | 88 | 91 | 92 => ("PF_B8G8R8A8", None),
+        61 => ("PF_G8", None),
+        other => bail!("texture format {other} is not supported"),
+    };
+    // Rows can be padded: the pitch says how wide the stored image really is.
+    let stored = match (block, pitch) {
+        (Some(b), p) if p >= b => p / b * 4,
+        (None, p) if p > 0 => p / if name == "PF_G8" { 1 } else { 4 },
+        _ => width,
+    }
+    .max(width);
+    let wide_rgba = crate::texdec::to_rgba(name, stored, height, data)?;
+    let rgba = if stored == width {
+        wide_rgba
+    } else {
+        wide_rgba.chunks(stored * 4).flat_map(|row| row[..width * 4].iter().copied()).collect()
+    };
+    Ok(Tex { width, height, rgba })
+}
+
+/// Find `<rel>.tex.<number>` for a path from an MDF, case-insensitively.
+fn find_texture(mesh: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.trim_end_matches(".tex").trim_end_matches(".TEX").replace('\\', "/");
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    let leaf = parts.last()?.to_lowercase();
+    let is_match = |name: &str| {
+        let n = name.to_lowercase();
+        n.strip_prefix(&format!("{leaf}.tex.")).is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.' || c.is_ascii_alphabetic()))
+    };
+    let child = |dir: &Path, want: &str, file: bool| -> Option<PathBuf> {
+        let direct = dir.join(want);
+        if !file && direct.is_dir() {
+            return Some(direct);
+        }
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            let ok = if file { is_match(&n) } else { n == want.to_lowercase() && e.path().is_dir() };
+            ok.then(|| e.path())
+        })
+    };
+    let walk = |start: &Path| -> Option<PathBuf> {
+        let mut dir = start.to_path_buf();
+        for p in &parts[..parts.len() - 1] {
+            dir = child(&dir, p, false)?;
+        }
+        child(&dir, parts[parts.len() - 1], true)
+    };
+    let dir = mesh.parent()?;
+    // The tree starts at a "natives/stm" folder somewhere above the mesh.
+    for base in dir.ancestors().take(12) {
+        for sub in ["", "stm", "natives/stm", "x64", "natives/x64", "streaming", "stm/streaming"] {
+            let mut root = base.to_path_buf();
+            let mut ok = true;
+            for s in sub.split('/').filter(|s| !s.is_empty()) {
+                match child(&root, s, false) {
+                    Some(r) => root = r,
+                    None => ok = false,
+                }
+            }
+            if ok {
+                if let Some(f) = walk(&root) {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    // Loose files next to the mesh, or in folders below it.
+    for base in [Some(dir), dir.parent()].into_iter().flatten() {
+        if let Some(f) = walkdir::WalkDir::new(base).max_depth(4).into_iter().flatten().find(|e| e.file_type().is_file() && is_match(&e.file_name().to_string_lossy())) {
+            return Some(f.into_path());
+        }
+    }
+    None
+}
+
+/// The `.mdf2` that belongs to a mesh: same name, then with `_mat` or `_00`,
+/// then the most similar one in the folder.
+pub fn find_mdf(mesh: &Path) -> Option<(PathBuf, u32)> {
+    let dir = mesh.parent()?;
+    let file = mesh.file_name()?.to_string_lossy().to_lowercase();
+    let stem = file.split(".mesh").next().unwrap_or(&file).to_owned();
+    let mut mdfs: Vec<(String, PathBuf, u32)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let (base, ver) = name.split_once(".mdf2.")?;
+            Some((base.to_owned(), e.path(), ver.parse().ok()?))
+        })
+        .collect();
+    for wanted in [stem.clone(), format!("{stem}_mat"), format!("{stem}_00")] {
+        if let Some(i) = mdfs.iter().position(|m| m.0 == wanted) {
+            let m = mdfs.swap_remove(i);
+            return Some((m.1, m.2));
+        }
+    }
+    let score = |b: &str| b.chars().zip(stem.chars()).filter(|(a, c)| a == c).count();
+    mdfs.into_iter().max_by_key(|m| score(&m.0)).map(|m| (m.1, m.2))
+}
+
+fn is_placeholder(path: &str) -> bool {
+    let p = path.to_lowercase();
+    p.contains("/null") || p.starts_with("null") || p.contains("systems/rendering/") || p.ends_with(".rtex")
+}
+
+fn decode(mesh: &Path, rel: &str, log: &dyn Fn(String)) -> Option<Tex> {
+    let Some(file) = find_texture(mesh, rel) else {
+        log(format!("Texture not found: {rel} (looked for {}.tex.* in a natives/stm folder above the mesh and next to it)", rel.trim_end_matches(".tex")));
+        return None;
+    };
+    match std::fs::read(&file).map_err(anyhow::Error::from).and_then(|b| read_tex(&b)) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log(format!("Could not read texture {}: {e:#}", file.display()));
+            None
+        }
+    }
+}
+
+fn save(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut buf = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new_with_quality(&mut buf, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
+    image::ImageEncoder::write_image(enc, rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8)?;
+    std::fs::write(path, buf)?;
+    Ok(())
+}
+
+/// Nearest-neighbour resample of an RGBA image.
+fn resize(t: &Tex, w: usize, h: usize) -> Vec<u8> {
+    if t.width == w && t.height == h {
+        return t.rgba.clone();
+    }
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let s = ((y * t.height / h) * t.width + x * t.width / w) * 4;
+            out[(y * w + x) * 4..][..4].copy_from_slice(&t.rgba[s..s + 4]);
+        }
+    }
+    out
+}
+
+/// The materials of the mesh slots (name, path), with their textures
+/// decoded to PNG in `cache`: colour from the `ALBM` map, a normal map from
+/// `NRMR`, and an ORM map built from the occlusion of `ATOS`, the roughness in
+/// the alpha of `NRMR` and the metal in the alpha of `ALBM`.
+pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn Fn(String)) -> HashMap<String, Material> {
+    let mut out = HashMap::new();
+    let Some((mdf_path, version)) = find_mdf(mesh) else {
+        log("No .mdf2 material file next to the mesh, so there are no textures to load.".into());
+        return out;
+    };
+    let mdf = match std::fs::read(&mdf_path).map_err(anyhow::Error::from).and_then(|b| parse_mdf(&b, version)) {
+        Ok(m) => m,
+        Err(e) => {
+            log(format!("Could not read {}: {e:#}", mdf_path.display()));
+            return out;
+        }
+    };
+    log(format!("Materials from {}", mdf_path.display()));
+    let mut cached: HashMap<String, Option<std::rc::Rc<Tex>>> = HashMap::new();
+    for (index, &(name, _)) in wanted.iter().enumerate() {
+        // By name; when the counts agree, by position.
+        let m = mdf.iter().find(|m| m.name.eq_ignore_ascii_case(name)).or_else(|| (mdf.len() == wanted.len()).then(|| &mdf[index]));
+        let Some(m) = m else { continue };
+        let pick = |pred: &dyn Fn(&str) -> bool| m.textures.iter().find(|(t, p)| pred(t) && !is_placeholder(p)).map(|(_, p)| p.clone());
+        let albedo = pick(&|t| t.starts_with("Base") && t.ends_with("Map") && !t.contains("Alpha") && !t.contains("Shift")).or_else(|| pick(&|t| t.starts_with("Base") && t.ends_with("Map")));
+        let normal = pick(&|t| t == "NormalRoughnessMap" || t.starts_with("NormalRoughness"));
+        let atos = pick(&|t| t.starts_with("AlphaTranslucent"));
+        if albedo.is_none() && normal.is_none() {
+            continue;
+        }
+        let mut get = |rel: &Option<String>| -> Option<std::rc::Rc<Tex>> {
+            let rel = rel.as_ref()?;
+            let key = rel.to_lowercase();
+            if !cached.contains_key(&key) {
+                cached.insert(key.clone(), decode(mesh, rel, log).map(std::rc::Rc::new));
+            }
+            cached.get(&key).cloned().flatten()
+        };
+        let leaf = |rel: &Option<String>| rel.as_ref().map(|r| r.rsplit('/').next().unwrap_or(r).trim_end_matches(".tex").to_owned());
+        let mut refs = Vec::new();
+        let safe = |s: &str| s.replace(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'), "_");
+        let path_of = |tag: &str, base: &str| cache.join(format!("{}_{}.png", safe(base), tag));
+        let albm = get(&albedo).map(|t| (t.width, t.height, t.rgba.clone()));
+        let nrmr = get(&normal).map(|t| (t.width, t.height, t.rgba.clone()));
+        let ao = get(&atos).map(|t| Tex { width: t.width, height: t.height, rgba: t.rgba.clone() });
+        if let (Some((w, h, px)), Some(l)) = (&albm, leaf(&albedo)) {
+            let p = path_of("color", &l);
+            let opaque: Vec<u8> = px.chunks(4).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
+            if save(&p, *w, *h, &opaque).is_ok() {
+                refs.push(TextureRef { parameter: "BaseColor".into(), name: l, game_path: albedo.clone().unwrap_or_default(), path: Some(p) });
+            }
+        }
+        if let (Some((w, h, px)), Some(l)) = (&nrmr, leaf(&normal)) {
+            let p = path_of("normal", &l);
+            // Red and green carry the normal; the engine's blue is not one.
+            let n: Vec<u8> = px
+                .chunks(4)
+                .flat_map(|c| {
+                    let (x, y) = (c[0] as f32 / 127.5 - 1.0, c[1] as f32 / 127.5 - 1.0);
+                    let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                    [c[0], c[1], ((z * 0.5 + 0.5) * 255.0).round() as u8, 255]
+                })
+                .collect();
+            if save(&p, *w, *h, &n).is_ok() {
+                refs.push(TextureRef { parameter: "Normal".into(), name: l.clone(), game_path: normal.clone().unwrap_or_default(), path: Some(p) });
+            }
+            // Packed: R occlusion, G roughness, B metal.
+            let (ow, oh) = (*w, *h);
+            let occ = ao.as_ref().map(|t| resize(t, ow, oh));
+            let met = albm.as_ref().map(|(aw, ah, a)| resize(&Tex { width: *aw, height: *ah, rgba: a.clone() }, ow, oh));
+            let orm: Vec<u8> = (0..ow * oh)
+                .flat_map(|i| [occ.as_ref().map_or(255, |o| o[i * 4 + 2]), px[i * 4 + 3], met.as_ref().map_or(0, |m| m[i * 4 + 3])])
+                .collect::<Vec<u8>>()
+                .chunks(3)
+                .flat_map(|c| [c[0], c[1], c[2], 255])
+                .collect();
+            let p = path_of("orm", &l);
+            if save(&p, ow, oh, &orm).is_ok() {
+                refs.push(TextureRef { parameter: "ORM".into(), name: format!("{l}_orm"), game_path: String::new(), path: Some(p) });
+            }
+        }
+        out.insert(name.to_lowercase(), Material { json: mdf_path.clone(), textures: refs });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide_bytes(s: &str) -> Vec<u8> {
+        s.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect()
+    }
+
+    /// A one material MDF (version 13) with a single texture.
+    fn mdf() -> Vec<u8> {
+        let mut d = vec![0u8; 16 + 64 + 32];
+        d[..4].copy_from_slice(b"MDF\0");
+        d[6] = 1;
+        let mut strings = Vec::new();
+        let base = d.len();
+        let put = |s: &str, strings: &mut Vec<u8>| {
+            let at = base + strings.len();
+            strings.extend(wide_bytes(s));
+            at as u64
+        };
+        let name = put("Body_Mat", &mut strings);
+        let kind = put("BaseMetalMap", &mut strings);
+        let path = put("a/b/body_albm.tex", &mut strings);
+        d[16..24].copy_from_slice(&name.to_le_bytes());
+        d[36..40].copy_from_slice(&1u32.to_le_bytes());
+        d[16 + 40..16 + 48].copy_from_slice(&((16 + 64) as u64).to_le_bytes());
+        d[80..88].copy_from_slice(&kind.to_le_bytes());
+        d[96..104].copy_from_slice(&path.to_le_bytes());
+        d.extend(strings);
+        d
+    }
+
+    #[test]
+    fn reads_material_files() {
+        let m = parse_mdf(&mdf(), 13).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].name, "Body_Mat");
+        assert_eq!(m[0].textures, vec![("BaseMetalMap".to_string(), "a/b/body_albm.tex".to_string())]);
+        assert!(parse_mdf(b"nope", 13).is_err());
+    }
+
+    /// A 4x4 BC1 TEX in the Resident Evil 3 layout, solid red.
+    fn tex() -> Vec<u8> {
+        let mut d = vec![0u8; 0x30];
+        d[..4].copy_from_slice(b"TEX\0");
+        d[4..8].copy_from_slice(&190_820_018u32.to_le_bytes());
+        d[8..10].copy_from_slice(&4u16.to_le_bytes());
+        d[10..12].copy_from_slice(&4u16.to_le_bytes());
+        d[14] = 1; // mips
+        d[15] = 1; // images
+        d[16..20].copy_from_slice(&71u32.to_le_bytes());
+        d[0x20..0x28].copy_from_slice(&0x30u64.to_le_bytes());
+        d[0x28..0x2c].copy_from_slice(&8u32.to_le_bytes());
+        d[0x2c..0x30].copy_from_slice(&8u32.to_le_bytes());
+        d.extend([0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0]);
+        d
+    }
+
+    #[test]
+    fn reads_tex_files() {
+        let t = read_tex(&tex()).unwrap();
+        assert_eq!((t.width, t.height), (4, 4));
+        assert_eq!(&t.rgba[..4], &[255, 0, 0, 255]);
+        assert!(read_tex(&tex()[..0x31]).is_err());
+    }
+
+    #[test]
+    fn finds_textures_and_materials_on_disk() {
+        let root = std::env::temp_dir().join(format!("retex_test_{}", std::process::id()));
+        let tree = root.join("natives/stm/Escape/Character/Player/mesh");
+        std::fs::create_dir_all(&tree).unwrap();
+        // Mixed case on purpose.
+        std::fs::create_dir_all(root.join("natives/stm/a/B")).unwrap();
+        std::fs::write(root.join("natives/stm/a/B/Body_ALBM.tex.190820018"), tex()).unwrap();
+        std::fs::write(tree.join("pl.mesh.1902042334"), b"x").unwrap();
+        std::fs::write(tree.join("pl.mdf2.13"), mdf()).unwrap();
+        let mesh = tree.join("pl.mesh.1902042334");
+        assert_eq!(find_mdf(&mesh).unwrap().1, 13);
+        assert!(find_texture(&mesh, "A/b/body_albm.tex").is_some());
+        assert!(find_texture(&mesh, "a/b/missing.tex").is_none());
+        let cache = root.join("cache");
+        let m = materials(&mesh, &[("Body_Mat", "")], &cache, &|s| println!("{s}"));
+        let refs = &m["body_mat"].textures;
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].path.as_ref().unwrap().is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reads_sample_mdf_if_provided() {
+        let Ok(path) = std::env::var("MDF_SAMPLE") else { return };
+        let m = parse_mdf(&std::fs::read(path).unwrap(), 13).unwrap();
+        for x in &m {
+            println!("{} {:?}", x.name, x.textures.iter().filter(|t| !is_placeholder(&t.1)).collect::<Vec<_>>());
+        }
+        assert!(!m.is_empty());
+    }
+}

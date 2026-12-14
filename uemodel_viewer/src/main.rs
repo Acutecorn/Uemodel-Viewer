@@ -17,6 +17,7 @@ mod skeleton;
 mod theme;
 mod obj;
 mod remesh;
+mod retex;
 mod fbx;
 mod texdec;
 mod ucas;
@@ -72,6 +73,16 @@ impl Part {
             "fbx" => fbx::parse(&bytes, &stem)?,
             _ => uemodel::parse(&bytes)?,
         };
+        if remesh::is_mesh(&bytes) {
+            let cache = std::env::temp_dir().join("uemodel_viewer_cache").join(format!("re_{:x}", {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                path.hash(&mut h);
+                h.finish()
+            }));
+            let materials = |names: &[(&str, &str)]| retex::materials(path, names, &cache, &|m| console::warn(m));
+            return Self::from_model_with(path, model, Some(&materials));
+        }
         Self::from_model(path, model)
     }
 
