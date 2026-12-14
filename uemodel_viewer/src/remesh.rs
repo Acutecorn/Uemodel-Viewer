@@ -196,7 +196,7 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     let mut used = vec![u32::MAX; vertex_size / position.stride.max(1)];
     let mut by_material: Vec<(usize, Vec<u32>)> = Vec::new();
     for piece in &pieces {
-        let mut indices = Vec::with_capacity(piece.index_count);
+        let mut indices: Vec<u32> = Vec::with_capacity(piece.index_count);
         let at = face_start + piece.first_index * index_size;
         let raw = d.get(at..at + piece.index_count * index_size).ok_or_else(|| anyhow!("index buffer is outside the file"))?;
         for chunk in raw.chunks_exact(index_size) {
@@ -234,10 +234,8 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
             }
             indices.push(used[v]);
         }
-        // The reflection flips the winding.
-        for t in indices.chunks_exact_mut(3) {
-            t.swap(1, 2);
-        }
+        // The engine winds its triangles clockwise (Direct3D), so after the
+        // reflection to Unreal space they already face the way the viewer expects.
         match by_material.iter_mut().find(|m| m.0 == piece.material) {
             Some(m) => m.1.extend(indices),
             None => by_material.push((piece.material, indices)),
@@ -350,5 +348,26 @@ mod tests {
         }
         println!("bounds {lo:?} {hi:?}");
     }
-}
 
+    /// Triangle winding and vertex normals have to agree, or the viewer
+    /// treats outward faces as backfaces and flips their lighting.
+    #[test]
+    fn winding_matches_normals_if_provided() {
+        let Ok(path) = std::env::var("REMESH_SAMPLE") else { return };
+        let m = parse(&std::fs::read(path).unwrap(), "x").unwrap();
+        let l = &m.lods[0];
+        let (mut agree, mut all) = (0usize, 0usize);
+        for t in l.indices.chunks_exact(3) {
+            let (a, b, c) = (l.positions[t[0] as usize], l.positions[t[1] as usize], l.positions[t[2] as usize]);
+            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let f = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let n = l.normals[t[0] as usize];
+            all += 1;
+            // Unreal space is left handed: the facing direction is the negated cross product.
+            if -(f[0] * n[0] + f[1] * n[1] + f[2] * n[2]) > 0.0 {
+                agree += 1;
+            }
+        }
+        assert!(agree * 100 > all * 95, "only {agree} of {all} triangles agree with their normals");
+    }
+}

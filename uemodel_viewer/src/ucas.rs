@@ -309,12 +309,29 @@ fn half(h: u16) -> f32 {
     if s == 1 { -v } else { v }
 }
 
-/// Skip a tagged property list.
-fn skip_properties(c: &mut Cur, names: &[String]) -> Result<()> {
+/// One component of an `FPackedNormal` (low precision tangent basis).
+///
+/// Unreal stores the sign in the high bit and flips it back when reading
+/// (`FPackedNormal` XORs the whole value with `0x80808080`), so the raw byte
+/// must not be scaled directly: 0x00 is 0, 0x7f is +1 and 0x80 is -1.
+fn packed_normal_byte(b: u8) -> f32 {
+    (b ^ 0x80) as f32 / 127.5 - 1.0
+}
+
+/// One component of an `FPackedRGBA16N` (high precision tangent basis).
+/// UE 4.20 and newer use the same sign flip as `FPackedNormal` (`0x8000`).
+fn packed_normal_short(v: u16) -> f32 {
+    (v ^ 0x8000) as f32 / 32767.5 - 1.0
+}
+
+/// Skip a tagged property list, returning `bHasVertexColors` (false when the
+/// property is not there).
+fn skip_properties(c: &mut Cur, names: &[String]) -> Result<bool> {
+    let mut has_vertex_colors = false;
     loop {
         let name = fname(c, names)?;
         if name == "None" {
-            return Ok(());
+            return Ok(has_vertex_colors);
         }
         let kind = fname(c, names)?;
         let size = c.i32()?;
@@ -325,7 +342,10 @@ fn skip_properties(c: &mut Cur, names: &[String]) -> Result<()> {
                 c.take(16)?;
             }
             "BoolProperty" => {
-                c.u8()?;
+                let value = c.u8()? != 0;
+                if name.eq_ignore_ascii_case("bHasVertexColors") {
+                    has_vertex_colors = value;
+                }
             }
             "ByteProperty" | "EnumProperty" | "ArrayProperty" => {
                 fname(c, names)?;
@@ -370,7 +390,7 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     ensure!(start <= d.len() as u64, "the mesh export lies outside the package");
     let end = (start + size).min(d.len() as u64) as usize;
     let mut c = Cur::new(&d[..end], start as usize);
-    skip_properties(&mut c, &h.names)?;
+    let has_vertex_colors = skip_properties(&mut c, &h.names)?;
     c.i32()?; // has object guid
     let strip = [c.u8()?, c.u8()?];
     ensure!(strip[0] & 1 != 0, "the mesh was not cooked; only cooked meshes can be read");
@@ -489,17 +509,18 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     ensure!(tcount == vertex_count && tsize == if high_tangent { 16 } else { 8 }, "unexpected tangent format");
     let (usize_, ucount, uvs_raw) = bulk(&mut c)?;
     let uv_stride = if full_uv { 8 } else { 4 };
-    ensure!(uv_sets == 0 || (ucount == vertex_count && usize_ == uv_sets * uv_stride), "unexpected UV format");
+    // One bulk element is a single UV: UV0, UV1, ... for each vertex in turn,
+    // so the element size is one UV and the element count is sets x vertices.
+    ensure!(uv_sets == 0 || (usize_ == uv_stride && ucount == uv_sets * vertex_count), "unexpected UV format");
 
     let normals: Vec<[f32; 3]> = tangents
         .chunks_exact(tsize)
         .map(|t| {
             if high_tangent {
-                let v = |o: usize| (u16::from_le_bytes([t[o], t[o + 1]]) as f32 - 32767.5) / 32767.5;
+                let v = |o: usize| packed_normal_short(u16::from_le_bytes([t[o], t[o + 1]]));
                 [v(8), v(10), v(12)]
             } else {
-                let v = |o: usize| t[o] as f32 / 127.5 - 1.0;
-                [v(4), v(5), v(6)]
+                [packed_normal_byte(t[4]), packed_normal_byte(t[5]), packed_normal_byte(t[6])]
             }
         })
         .collect();
@@ -507,7 +528,7 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     for set in 0..uv_sets {
         let mut v = Vec::with_capacity(vertex_count);
         for i in 0..vertex_count {
-            let o = i * usize_ + set * uv_stride;
+            let o = (i * uv_sets + set) * uv_stride;
             let b = &uvs_raw[o..o + uv_stride];
             v.push(if full_uv {
                 [f32::from_le_bytes(b[..4].try_into()?), f32::from_le_bytes(b[4..8].try_into()?)]
@@ -526,14 +547,19 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     c.i32()?;
     bulk(&mut c)?;
 
-    c.take(2)?;
-    c.i32()?;
-    let color_count = c.i32()?;
+    // Cooked meshes only carry a vertex color buffer when the mesh was saved
+    // with vertex colors; without the flag the adjacency index buffer follows
+    // the skin weights, so reading colors here would desync the stream.
     let mut colors = Vec::new();
-    if color_count > 0 {
-        let (_, n, raw) = bulk(&mut c)?;
-        if n == vertex_count {
-            colors.push(("Color".to_owned(), raw.chunks_exact(4).map(|b| [b[2], b[1], b[0], b[3]]).collect()));
+    if has_vertex_colors {
+        c.take(2)?;
+        c.i32()?;
+        let color_count = c.i32()?;
+        if color_count > 0 {
+            let (_, n, raw) = bulk(&mut c)?;
+            if n == vertex_count {
+                colors.push(("Color".to_owned(), raw.chunks_exact(4).map(|b| [b[2], b[1], b[0], b[3]]).collect()));
+            }
         }
     }
 
@@ -862,6 +888,17 @@ mod tests {
     }
 
     #[test]
+    fn packed_normals_have_the_sign_bit_flipped() {
+        // Unreal stores the sign in the high bit and XORs it back on read.
+        assert!((packed_normal_byte(0x00)).abs() < 0.01);
+        assert!((packed_normal_byte(0x7f) - 1.0).abs() < 0.01);
+        assert!((packed_normal_byte(0x80) + 1.0).abs() < 0.01);
+        assert!((packed_normal_short(0x0000)).abs() < 0.01);
+        assert!((packed_normal_short(0x7fff) - 1.0).abs() < 0.01);
+        assert!((packed_normal_short(0x8000) + 1.0).abs() < 0.01);
+    }
+
+    #[test]
     fn reads_sample_if_provided() {
         let Ok(path) = std::env::var("UCAS_SAMPLE") else { return };
         let c = Container::open(Path::new(&path)).unwrap();
@@ -869,6 +906,11 @@ mod tests {
         let m = c.load(&c.models[0]).unwrap();
         let lod = &m.lods[0];
         assert_eq!(lod.positions.len(), lod.normals.len());
+        // Wrongly unpacked normals are not unit length and ruin the shading.
+        for n in &lod.normals {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 0.05, "normal {n:?} has length {len}");
+        }
         assert!(!m.bones.is_empty());
         println!("{}: {} verts, {} indices, {} sections, {} bones", m.name, lod.positions.len(), lod.indices.len(), lod.sections.len(), m.bones.len());
     }

@@ -434,4 +434,13 @@ mod tests {
         }
         assert!(!m.is_empty());
     }
+
+    #[test]
+    fn dumps_textures_if_provided() {
+        let Ok(list) = std::env::var("TEX_DUMP") else { return };
+        for f in list.split(':') {
+            let t = read_tex(&std::fs::read(f).unwrap()).unwrap();
+            save(Path::new(&format!("/tmp/texdump_{}.png", Path::new(f).file_name().unwrap().to_string_lossy())), t.width, t.height, &t.rgba).unwrap();
+        }
+    }
 }
