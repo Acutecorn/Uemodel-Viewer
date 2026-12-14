@@ -324,12 +324,14 @@ fn packed_normal_short(v: u16) -> f32 {
     (v ^ 0x8000) as f32 / 32767.5 - 1.0
 }
 
-/// Skip a tagged property list.
-fn skip_properties(c: &mut Cur, names: &[String]) -> Result<()> {
+/// Skip a tagged property list, returning `bHasVertexColors` (false when the
+/// property is not there).
+fn skip_properties(c: &mut Cur, names: &[String]) -> Result<bool> {
+    let mut has_vertex_colors = false;
     loop {
         let name = fname(c, names)?;
         if name == "None" {
-            return Ok(());
+            return Ok(has_vertex_colors);
         }
         let kind = fname(c, names)?;
         let size = c.i32()?;
@@ -340,7 +342,10 @@ fn skip_properties(c: &mut Cur, names: &[String]) -> Result<()> {
                 c.take(16)?;
             }
             "BoolProperty" => {
-                c.u8()?;
+                let value = c.u8()? != 0;
+                if name.eq_ignore_ascii_case("bHasVertexColors") {
+                    has_vertex_colors = value;
+                }
             }
             "ByteProperty" | "EnumProperty" | "ArrayProperty" => {
                 fname(c, names)?;
@@ -385,7 +390,7 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     ensure!(start <= d.len() as u64, "the mesh export lies outside the package");
     let end = (start + size).min(d.len() as u64) as usize;
     let mut c = Cur::new(&d[..end], start as usize);
-    skip_properties(&mut c, &h.names)?;
+    let has_vertex_colors = skip_properties(&mut c, &h.names)?;
     c.i32()?; // has object guid
     let strip = [c.u8()?, c.u8()?];
     ensure!(strip[0] & 1 != 0, "the mesh was not cooked; only cooked meshes can be read");
@@ -504,7 +509,9 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     ensure!(tcount == vertex_count && tsize == if high_tangent { 16 } else { 8 }, "unexpected tangent format");
     let (usize_, ucount, uvs_raw) = bulk(&mut c)?;
     let uv_stride = if full_uv { 8 } else { 4 };
-    ensure!(uv_sets == 0 || (ucount == vertex_count && usize_ == uv_sets * uv_stride), "unexpected UV format");
+    // One bulk element is a single UV: UV0, UV1, ... for each vertex in turn,
+    // so the element size is one UV and the element count is sets x vertices.
+    ensure!(uv_sets == 0 || (usize_ == uv_stride && ucount == uv_sets * vertex_count), "unexpected UV format");
 
     let normals: Vec<[f32; 3]> = tangents
         .chunks_exact(tsize)
@@ -521,7 +528,7 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     for set in 0..uv_sets {
         let mut v = Vec::with_capacity(vertex_count);
         for i in 0..vertex_count {
-            let o = i * usize_ + set * uv_stride;
+            let o = (i * uv_sets + set) * uv_stride;
             let b = &uvs_raw[o..o + uv_stride];
             v.push(if full_uv {
                 [f32::from_le_bytes(b[..4].try_into()?), f32::from_le_bytes(b[4..8].try_into()?)]
@@ -540,14 +547,19 @@ fn parse_skeletal(d: &[u8], name: &str, resolve: &dyn Fn(u64) -> String) -> Resu
     c.i32()?;
     bulk(&mut c)?;
 
-    c.take(2)?;
-    c.i32()?;
-    let color_count = c.i32()?;
+    // Cooked meshes only carry a vertex color buffer when the mesh was saved
+    // with vertex colors; without the flag the adjacency index buffer follows
+    // the skin weights, so reading colors here would desync the stream.
     let mut colors = Vec::new();
-    if color_count > 0 {
-        let (_, n, raw) = bulk(&mut c)?;
-        if n == vertex_count {
-            colors.push(("Color".to_owned(), raw.chunks_exact(4).map(|b| [b[2], b[1], b[0], b[3]]).collect()));
+    if has_vertex_colors {
+        c.take(2)?;
+        c.i32()?;
+        let color_count = c.i32()?;
+        if color_count > 0 {
+            let (_, n, raw) = bulk(&mut c)?;
+            if n == vertex_count {
+                colors.push(("Color".to_owned(), raw.chunks_exact(4).map(|b| [b[2], b[1], b[0], b[3]]).collect()));
+            }
         }
     }
 
