@@ -118,16 +118,37 @@ impl Part {
         Ok(Self { path: path.to_owned(), model: Arc::new(model), slots, visible: true, lod: 0, selected: 0 })
     }
 
-    /// Blender can import only the formats of the finder.
-    fn sendable(&self) -> bool {
-        self.path.extension().is_some_and(|e| ["uemodel", "psk", "pskx"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+    /// Whether Blender can import the file itself.
+    fn native_for_blender(&self) -> bool {
+        self.path.is_file() && self.path.extension().is_some_and(|e| ["uemodel", "psk", "pskx", "obj", "fbx"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+    }
+
+    /// The file Blender gets. RE Engine meshes and container models have no
+    /// Blender importer, so they are converted to a `.pskx` first.
+    fn file_for_blender(&self) -> anyhow::Result<PathBuf> {
+        if self.native_for_blender() {
+            return Ok(self.path.clone());
+        }
+        let bytes = psk::write(&self.model)?;
+        let dir = std::env::temp_dir().join("uemodel_viewer_cache").join("blender");
+        std::fs::create_dir_all(&dir)?;
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.path.hash(&mut h);
+            h.finish()
+        };
+        let safe: String = self.model.name.chars().map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+        let file = dir.join(format!("{safe}_{:08x}.pskx", hash as u32));
+        std::fs::write(&file, bytes)?;
+        Ok(file)
     }
 
     fn name(&self) -> String {
         self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
     }
 
-    fn for_blender(&self) -> bridge::Part {
+    fn for_blender(&self, model: PathBuf) -> bridge::Part {
         let materials = self
             .slots
             .iter()
@@ -141,7 +162,7 @@ impl Part {
                 hidden: !s.visible,
             })
             .collect();
-        bridge::Part { model: self.path.clone(), materials }
+        bridge::Part { model, materials }
     }
 
     fn slot_index(&self, material: &str) -> usize {
@@ -591,12 +612,20 @@ impl App {
                 merge_now = false;
             }
         }
-        for p in parts.iter().filter(|p| !p.sendable()) {
-            console::warn(format!("{} was not sent: Blender can only import .uemodel and .pskx files from here.", p.name()));
+        let mut request: Vec<bridge::Part> = Vec::new();
+        for p in parts {
+            match p.file_for_blender() {
+                Ok(file) => {
+                    if !p.native_for_blender() {
+                        console::info(format!("{} is sent to Blender as a converted .pskx file.", p.name()));
+                    }
+                    request.push(p.for_blender(file));
+                }
+                Err(why) => console::warn(format!("{} was not sent: {why}", p.name())),
+            }
         }
-        let request: Vec<bridge::Part> = parts.iter().filter(|p| p.sendable()).map(|p| p.for_blender()).collect();
         if request.is_empty() {
-            self.blender_status = Some(Err("Nothing to send: OBJ, FBX and container models cannot be sent to Blender.".to_owned()));
+            self.blender_status = Some(Err("Nothing could be sent to Blender; see the console.".to_owned()));
             return;
         }
         let naming = &self.settings.settings.bones;

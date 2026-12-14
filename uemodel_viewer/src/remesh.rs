@@ -4,7 +4,7 @@
 //! The layout follows the Noesis plugin by alphaZomega
 //! (https://github.com/alphazolam/fmt_RE_MESH-Noesis-Plugin).
 //! Only the first LOD group is read. Materials are named but have no textures,
-//! because those live in separate MDF files. Skin weights are not read.
+//! because those live in separate MDF files. Skin weights are kept for Blender.
 //! The engine is right handed with Y up and uses meters; the result is in
 //! Unreal space (Z up, left handed, centimeters).
 
@@ -186,6 +186,21 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     let uv_el = element(2);
     let color_el = element(5);
 
+    // Skin weights name bones through a per-mesh table of bone numbers.
+    let weights_el = element(4);
+    let mut bone_map: Vec<u16> = Vec::new();
+    if bones_offset != 0 && weights_el.is_some() {
+        let mut c = Cur::at(d, bones_offset)?;
+        let _count = c.u32()?;
+        let map_count = c.u32()? as usize;
+        if map_count < 1 << 12 {
+            let mut c = Cur::at(d, bones_offset + 48)?;
+            for _ in 0..map_count {
+                bone_map.push(c.u16()?);
+            }
+        }
+    }
+
     let mut lod = Lod { name: "LOD 0".into(), ..Default::default() };
     let mut uvs: Vec<[f32; 2]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
@@ -230,6 +245,18 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
                         colors.push([255; 4]);
                     }
                 }
+                let mut list = Vec::new();
+                if let Some(w) = weights_el.and_then(|e| vertices.get(v * e.stride + e.offset..)?.get(..16)) {
+                    for k in 0..8 {
+                        let weight = w[8 + k] as f32 / 255.0;
+                        if weight > 0.0 {
+                            if let Some(&bone) = bone_map.get(w[k] as usize) {
+                                list.push((bone, weight));
+                            }
+                        }
+                    }
+                }
+                lod.skin.push(list);
                 used[v] = (lod.positions.len() - 1) as u32;
             }
             indices.push(used[v]);
@@ -257,6 +284,7 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
 
     // Skeleton.
     let mut bones = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
     if bones_offset != 0 {
         let mut c = Cur::at(d, bones_offset)?;
         let count = c.u32()? as usize;
@@ -287,7 +315,6 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
             raw.push((number, parent, reflect * local * reflect, name));
         }
         // Put parents before their children.
-        let mut order: Vec<usize> = Vec::new();
         let mut placed = vec![false; count];
         while order.len() < count {
             let before = order.len();
@@ -313,6 +340,20 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
             bones.push(Bone { name: name.clone(), parent: parent_new, position: t.to_array(), rotation: r.to_array(), scale: s.to_array() });
         }
     }
+    // The skeleton was reordered with parents first; weights name the old numbers.
+    if !bone_map.is_empty() {
+        let mut new_index = vec![0u16; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            new_index[old] = new as u16;
+        }
+        for list in &mut lod.skin {
+            for (bone, _) in list.iter_mut() {
+                *bone = new_index.get(*bone as usize).copied().unwrap_or(0);
+            }
+        }
+    } else {
+        lod.skin.clear();
+    }
     Ok(Model { name: name.to_owned(), format: "RE Engine mesh".into(), lods: vec![lod], bones })
 }
 
@@ -336,6 +377,11 @@ mod tests {
         let m = parse(&std::fs::read(path).unwrap(), "s").unwrap();
         let l = &m.lods[0];
         println!("{} verts, {} indices, {} bones", l.positions.len(), l.indices.len(), m.bones.len());
+        let weighted = l.skin.iter().filter(|s| !s.is_empty()).count();
+        let bad = l.skin.iter().flatten().filter(|(b, _)| *b as usize >= m.bones.len()).count();
+        println!("skin: {weighted}/{} weighted, {bad} bad", l.skin.len());
+        assert_eq!(bad, 0);
+        assert!(crate::psk::parse(&crate::psk::write(&m).unwrap(), "x").is_ok());
         for s in &l.sections {
             println!("{} {}", s.material, s.index_count);
         }

@@ -10,7 +10,7 @@ file and enable it. Listens on this computer only (127.0.0.1).
 bl_info = {
     "name": "UEModel Viewer Bridge",
     "author": "UEModel Previewer",
-    "version": (1, 6, 0),
+    "version": (1, 7, 0),
     "blender": (4, 2, 0),
     "location": "Runs in the background",
     "description": "Import models sent from UEModel Previewer",
@@ -163,9 +163,15 @@ def _check_model(part: dict) -> Path:
     """Everything that can be known before importing, so a bad part imports nothing."""
     model = Path(str(part.get("model", "")))
     suffix = model.suffix.lower()
-    if suffix not in {".uemodel", ".psk", ".pskx"} or not model.is_file():
+    if suffix not in {".uemodel", ".psk", ".pskx", ".obj", ".fbx"} or not model.is_file():
         raise ValueError(f"model file not found: {model}")
-    if suffix == ".uemodel":
+    if suffix == ".obj":
+        if not (hasattr(bpy.ops.wm, "obj_import") or hasattr(bpy.ops.import_scene, "obj")):
+            raise ValueError("this Blender has no OBJ importer; enable it in Preferences > Add-ons")
+    elif suffix == ".fbx":
+        if not hasattr(bpy.ops.import_scene, "fbx"):
+            raise ValueError("the FBX importer is not enabled in Blender (Preferences > Add-ons > Import-Export: FBX format)")
+    elif suffix == ".uemodel":
         if not hasattr(bpy.types, "UF_OT_import_uemodel"):
             raise ValueError("the UEFormat add-on is not enabled in Blender")
     elif not hasattr(bpy.types, "PSK_OT_import_file"):
@@ -180,8 +186,17 @@ def _import_part(model: Path, materials: dict) -> tuple[list, int]:
     objects_before = set(bpy.data.objects)
     materials_before = set(bpy.data.materials)
 
-    if model.suffix.lower() == ".uemodel":
+    suffix = model.suffix.lower()
+    if suffix == ".uemodel":
         bpy.ops.uf.import_uemodel(directory=str(model.parent), files=[{"name": model.name}])
+    elif suffix == ".obj":
+        # Blender 3.x ships import_scene.obj, 4.x wm.obj_import.
+        if hasattr(bpy.ops.wm, "obj_import"):
+            bpy.ops.wm.obj_import(filepath=str(model))
+        else:
+            bpy.ops.import_scene.obj(filepath=str(model))
+    elif suffix == ".fbx":
+        bpy.ops.import_scene.fbx(filepath=str(model))
     else:
         # ActorX is in centimetres; 0.01 matches the size UEFormat imports at.
         bpy.ops.psk.import_file(filepath=str(model), scale=0.01)

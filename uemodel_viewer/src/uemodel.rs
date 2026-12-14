@@ -30,6 +30,9 @@ pub struct Lod {
     pub indices: Vec<u32>,
     pub colors: Vec<(String, Vec<[u8; 4]>)>,
     pub sections: Vec<Section>,
+    /// Skin weights per vertex as (bone index, weight). Empty when the format
+    /// was read without them; only sending to Blender uses them.
+    pub skin: Vec<Vec<(u16, f32)>>,
 }
 
 /// A range of the index buffer drawn with one material.

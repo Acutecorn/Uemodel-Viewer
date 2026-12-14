@@ -141,6 +141,145 @@ pub fn parse(bytes: &[u8], name: &str) -> Result<Model> {
     Ok(Model { name: name.to_owned(), format: "ActorX PSK".into(), lods: vec![lod], bones })
 }
 
+/// Write a model as `.pskx`, the inverse of `parse`, so formats Blender
+/// cannot import itself can be sent to it. Uses the first LOD.
+pub fn write(model: &Model) -> Result<Vec<u8>> {
+    let lod = model.lods.first().context("the model has no mesh")?;
+    let n = lod.positions.len();
+    let mut out = Vec::new();
+    fn chunk(out: &mut Vec<u8>, id: &str, size: usize, count: usize, body: &[u8]) {
+        let mut header = id.as_bytes().to_vec();
+        header.resize(20, 0);
+        out.extend(header);
+        out.extend(0u32.to_le_bytes());
+        out.extend((size as u32).to_le_bytes());
+        out.extend((count as u32).to_le_bytes());
+        out.extend(body);
+    }
+    let f = |v: f32| v.to_le_bytes();
+    chunk(&mut out, "ACTRHEAD", 0, 0, &[]);
+
+    let mut body = Vec::new();
+    for p in &lod.positions {
+        let p = mirror(*p);
+        p.iter().for_each(|&v| body.extend(f(v)));
+    }
+    chunk(&mut out, "PNTS0000", 12, n, &body);
+
+    // One wedge per vertex; the material of a wedge is that of its section.
+    let mut material_of = vec![0u8; n];
+    for (i, s) in lod.sections.iter().enumerate() {
+        for &v in &lod.indices[s.first_index..s.first_index + s.index_count] {
+            material_of[v as usize] = i.min(255) as u8;
+        }
+    }
+    let uv0 = lod.uvs.first();
+    let mut body = Vec::new();
+    for i in 0..n {
+        body.extend((i as u32).to_le_bytes());
+        let uv = uv0.map_or([0.0; 2], |u| u[i]);
+        body.extend(f(uv[0]));
+        body.extend(f(uv[1]));
+        body.push(material_of[i]);
+        body.extend([0u8; 3]);
+    }
+    chunk(&mut out, "VTXW0000", 16, n, &body);
+
+    let mut body = Vec::new();
+    let mut faces = 0;
+    for (m, s) in lod.sections.iter().enumerate() {
+        for t in lod.indices[s.first_index..s.first_index + s.index_count].chunks_exact(3) {
+            // The reader reverses the corners, so reverse them back.
+            if n <= 65536 {
+                for &w in &[t[2], t[1], t[0]] {
+                    body.extend((w as u16).to_le_bytes());
+                }
+                body.push(m.min(255) as u8);
+                body.push(0);
+                body.extend(1u32.to_le_bytes());
+            } else {
+                for &w in &[t[2], t[1], t[0]] {
+                    body.extend(w.to_le_bytes());
+                }
+                body.push(m.min(255) as u8);
+                body.push(0);
+                body.extend(1u32.to_le_bytes());
+            }
+            faces += 1;
+        }
+    }
+    if n <= 65536 {
+        chunk(&mut out, "FACE0000", 12, faces, &body);
+    } else {
+        chunk(&mut out, "FACE3200", 18, faces, &body);
+    }
+
+    let mut body = Vec::new();
+    for (i, s) in lod.sections.iter().enumerate() {
+        let mut name = s.material.as_bytes().to_vec();
+        name.truncate(63);
+        name.resize(64, 0);
+        body.extend(name);
+        body.extend((i as i32).to_le_bytes());
+        body.extend([0u8; 20]);
+    }
+    chunk(&mut out, "MATT0000", 88, lod.sections.len(), &body);
+
+    let mut body = Vec::new();
+    for (i, b) in model.bones.iter().enumerate() {
+        let mut name = b.name.as_bytes().to_vec();
+        name.truncate(63);
+        name.resize(64, 0);
+        body.extend(name);
+        body.extend(0u32.to_le_bytes());
+        body.extend((model.bones.iter().filter(|c| c.parent == i as i32).count() as u32).to_le_bytes());
+        // Only the first bone may be a root; others attach to it.
+        let parent = if i == 0 { 0 } else { b.parent.max(0) as u32 };
+        body.extend(parent.to_le_bytes());
+        let q = Quat::from_xyzw(-b.rotation[0], b.rotation[1], -b.rotation[2], b.rotation[3]);
+        let q = if i > 0 { q.conjugate() } else { q };
+        [q.x, q.y, q.z, q.w].iter().for_each(|&v| body.extend(f(v)));
+        mirror(b.position).iter().for_each(|&v| body.extend(f(v)));
+        body.extend([0u8; 16]);
+    }
+    chunk(&mut out, "REFSKELT", 120, model.bones.len(), &body);
+
+    if !lod.normals.is_empty() {
+        let mut body = Vec::new();
+        for v in &lod.normals {
+            mirror(*v).iter().for_each(|&x| body.extend(f(x)));
+        }
+        chunk(&mut out, "VTXNORMS", 12, n, &body);
+    }
+    for (i, uv) in lod.uvs.iter().enumerate().skip(1) {
+        let mut body = Vec::new();
+        for v in uv {
+            body.extend(f(v[0]));
+            body.extend(f(v[1]));
+        }
+        chunk(&mut out, &format!("EXTRAUVS{}", i - 1), 8, n, &body);
+    }
+    if let Some((_, colors)) = lod.colors.first() {
+        let body: Vec<u8> = colors.iter().flatten().copied().collect();
+        chunk(&mut out, "VERTEXCOLOR", 4, n, &body);
+    }
+
+    if lod.skin.len() == n && !model.bones.is_empty() {
+        let mut body = Vec::new();
+        let mut count = 0;
+        for (v, list) in lod.skin.iter().enumerate() {
+            for &(bone, weight) in list {
+                body.extend(f(weight));
+                body.extend((v as u32).to_le_bytes());
+                body.extend((bone as u32).to_le_bytes());
+                count += 1;
+            }
+        }
+        chunk(&mut out, "RAWWEIGHTS", 12, count, &body);
+    }
+    Ok(out)
+}
+
 fn read_bone(index: usize, r: &[u8]) -> Bone {
     // name[64], flags, child count, parent, quaternion, position
     let mut q = Quat::from_xyzw(f32_at(r, 76), f32_at(r, 80), f32_at(r, 84), f32_at(r, 88));
@@ -216,6 +355,25 @@ mod tests {
         assert_eq!(lod.positions[2], [0.0, -2.0, 0.0]);
         assert_eq!(lod.indices, [2, 1, 0]);
         assert_eq!(lod.sections[0].material, "MI_Test");
+    }
+
+    #[test]
+    fn written_files_read_back_the_same() {
+        let mut model = parse(&triangle(), "t").unwrap();
+        model.bones.push(Bone { name: "root".into(), parent: -1, position: [1.0, 2.0, 3.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] });
+        let q = Quat::from_axis_angle(glam::Vec3::new(0.3, -0.5, 0.8).normalize(), 0.7);
+        model.bones.push(Bone { name: "child".into(), parent: 0, position: [0.0, 4.0, 5.0], rotation: q.to_array(), scale: [1.0; 3] });
+        model.lods[0].skin = vec![vec![(1, 1.0)], vec![(0, 0.5), (1, 0.5)], vec![]];
+        let back = parse(&write(&model).unwrap(), "t").unwrap();
+        let (a, b) = (&model.lods[0], &back.lods[0]);
+        assert_eq!(a.positions, b.positions);
+        assert_eq!(a.indices, b.indices);
+        assert_eq!(a.sections[0].material, b.sections[0].material);
+        assert_eq!(model.bones[1].parent, back.bones[1].parent);
+        for (x, y) in model.bones[1].rotation.iter().zip(&back.bones[1].rotation) {
+            assert!((x - y).abs() < 1e-6);
+        }
+        assert_eq!(model.bones[1].position, back.bones[1].position);
     }
 
     #[test]

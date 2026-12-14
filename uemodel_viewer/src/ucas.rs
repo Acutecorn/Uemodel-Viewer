@@ -622,6 +622,7 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
         triangles: usize,
         base: usize,
         vertices: usize,
+        bone_map: Vec<u16>,
     }
     let mut sections = Vec::new();
     for _ in 0..section_count {
@@ -641,8 +642,8 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
             let n = c.count(1)?;
             c.take(n)?;
         }
-        let bone_map = c.count(2)?;
-        c.take(bone_map * 2)?;
+        let bone_map_len = c.count(2)?;
+        let bone_map: Vec<u16> = c.take(bone_map_len * 2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
         let vertices = c.u32()? as usize;
         c.i32()?; // max bone influences
         c.i16()?; // cloth object index
@@ -654,7 +655,7 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
             c.take(n * 8)?;
         }
         c.i32()?; // disabled
-        sections.push(Sec { material, first, triangles, base, vertices });
+        sections.push(Sec { material, first, triangles, base, vertices, bone_map });
     }
     let active = c.count(2)?;
     c.take(active * 2)?;
@@ -720,10 +721,40 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
         uvs.push(v);
     }
 
-    // Skin weights are not used by the viewer; step over them to reach the colors.
+    // Skin weights: the viewer does not draw with them, but Blender gets them.
     c.take(2)?;
-    c.take(4 + 4 + 4 + 4 + 4 + if h.ue5 { 4 } else { 0 })?; // variable bones, max influences, bones, vertices, 16-bit index, 16-bit weights
-    bulk(&mut c)?;
+    let variable = c.i32()? != 0;
+    let max_influences = c.u32()? as usize;
+    c.take(8)?; // bones, vertices
+    let wide_index = c.i32()? != 0;
+    let wide_weight = h.ue5 && c.i32()? != 0;
+    let (_, _, weight_data) = bulk(&mut c)?;
+    let (ib, wb) = (if wide_index { 2 } else { 1 }, if wide_weight { 2 } else { 1 });
+    let stride = max_influences * (ib + wb);
+    let mut skin: Vec<Vec<(u16, f32)>> = Vec::new();
+    if !variable && max_influences > 0 && max_influences <= 16 && weight_data.len() == stride * vertex_count {
+        for s in &sections {
+            for v in s.base..s.base + s.vertices {
+                let r = &weight_data[v * stride..(v + 1) * stride];
+                let mut list = Vec::new();
+                for k in 0..max_influences {
+                    let bone = if wide_index { u16::from_le_bytes([r[k * 2], r[k * 2 + 1]]) } else { r[k] as u16 };
+                    let o = max_influences * ib + k * wb;
+                    let weight = if wide_weight { u16::from_le_bytes([r[o], r[o + 1]]) as f32 / 65535.0 } else { r[o] as f32 / 255.0 };
+                    if weight > 0.0 {
+                        if let Some(&b) = s.bone_map.get(bone as usize) {
+                            list.push((b, weight));
+                        }
+                    }
+                }
+                if skin.len() <= v {
+                    skin.resize(v + 1, Vec::new());
+                }
+                skin[v] = list;
+            }
+        }
+        skin.resize(vertex_count, Vec::new());
+    }
     c.take(2)?;
     c.i32()?;
     bulk(&mut c)?;
@@ -757,7 +788,7 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
         }
     }
 
-    let mut lod = Lod { name: "LOD 0".into(), positions, normals, uvs, indices, colors, sections: Vec::new() };
+    let mut lod = Lod { name: "LOD 0".into(), positions, normals, uvs, indices, colors, sections: Vec::new(), skin };
     for s in &sections {
         ensure!(s.first + s.triangles * 3 <= lod.indices.len(), "section is outside the index buffer");
         ensure!(s.base + s.vertices <= vertex_count, "section is outside the vertex buffer");
@@ -1207,6 +1238,17 @@ mod tests {
             }
         }
         println!("winding: {agree}/{total}");
+        if m.format == "Unreal container" && !lod.skin.is_empty() {
+            assert_eq!(lod.skin.len(), lod.positions.len());
+            let weighted = lod.skin.iter().filter(|l| !l.is_empty()).count();
+            let bad = lod.skin.iter().flatten().filter(|(b, _)| *b as usize >= m.bones.len()).count();
+            let sums: f32 = lod.skin.iter().map(|l| l.iter().map(|x| x.1).sum::<f32>()).sum::<f32>() / weighted.max(1) as f32;
+            println!("skin: {weighted}/{} vertices weighted, {bad} bad bones, mean weight sum {sums}", lod.skin.len());
+            assert_eq!(bad, 0);
+            let back = crate::psk::parse(&crate::psk::write(&m).unwrap(), "x").unwrap();
+            assert_eq!(back.lods[0].positions.len(), lod.positions.len());
+            assert_eq!(back.bones.len(), m.bones.len());
+        }
         assert!(agree * 100 >= total * 95);
         for s in &lod.sections {
             println!("section {} -> {} ({} indices)", s.material, s.material_path, s.index_count);
