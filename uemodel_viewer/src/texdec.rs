@@ -91,6 +91,29 @@ fn blocks(format: &str, width: usize, height: usize, data: &[u8], out: &mut [u8]
     let size = if format == "PF_DXT1" || format == "PF_BC4" { 8 } else { 16 };
     let (bx, by) = (width.div_ceil(4), height.div_ceil(4));
     ensure!(data.len() >= bx * by * size, "texture data is too short ({} of {} bytes)", data.len(), bx * by * size);
+    // Each strip begins at a block boundary and writes disjoint output rows.
+    // Keep small maps on the calling thread and cap concurrency for large maps.
+    let workers = if width * height >= 512 * 512 {
+        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(by)
+    } else {
+        1
+    };
+    if workers == 1 {
+        decode_rows(format, width, size, data, out);
+    } else {
+        let rows = by.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (src, dst) in data.chunks(rows * bx * size).zip(out.chunks_mut(rows * 4 * width * 4)) {
+                scope.spawn(move || decode_rows(format, width, size, src, dst));
+            }
+        });
+    }
+    Ok(())
+}
+
+fn decode_rows(format: &str, width: usize, size: usize, data: &[u8], out: &mut [u8]) {
+    let height = out.len() / (width * 4);
+    let (bx, by) = (width.div_ceil(4), height.div_ceil(4));
     let mut tile = [0u8; 64];
     for y in 0..by {
         for x in 0..bx {
@@ -130,7 +153,6 @@ fn blocks(format: &str, width: usize, height: usize, data: &[u8], out: &mut [u8]
             }
         }
     }
-    Ok(())
 }
 
 /// High dynamic range colours, brought into range and gamma corrected.
@@ -166,6 +188,19 @@ fn bc6h(width: usize, height: usize, data: &[u8], out: &mut [u8]) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_strips_match_serial_decode_with_partial_edges() {
+        let (width, height) = (513usize, 519usize);
+        for (format, size) in [("PF_DXT1", 8), ("PF_BC7", 16)] {
+            let len = width.div_ceil(4) * height.div_ceil(4) * size;
+            let data: Vec<_> = (0..len).map(|i| (i ^ (i >> 7)) as u8).collect();
+            let mut serial = vec![255; width * height * 4];
+            decode_rows(format, width, size, &data, &mut serial);
+            assert_eq!(to_rgba(format, width, height, &data).unwrap(), serial);
+            assert!(to_rgba(format, width, height, &data[..len - 1]).is_err());
+        }
+    }
 
     #[test]
     fn bc1_solid_color() {

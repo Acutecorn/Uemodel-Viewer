@@ -8,7 +8,9 @@
 use crate::assets::{Material, TextureRef};
 use anyhow::{anyhow, bail, ensure, Result};
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    rc::Rc,
     path::{Path, PathBuf},
 };
 
@@ -164,14 +166,16 @@ pub fn read_tex(d: &[u8]) -> Result<Tex> {
     let rows = height.div_ceil(block.1);
     let expected = row * rows;
     // Drop the padding of the rows and of the image as a whole.
-    let tight: Vec<u8> = if pitch == line && data.len() == expected {
-        data.to_vec()
+    let tight;
+    let pixels = if pitch == line && data.len() == expected {
+        data
     } else {
         ensure!(pitch >= row || pitch == 0, "unexpected row pitch {pitch}");
         let step = if pitch == 0 { row } else { pitch };
-        data.chunks(step.max(1)).take(rows).flat_map(|r| r.iter().copied().take(row)).collect()
+        tight = data.chunks(step.max(1)).take(rows).flat_map(|r| r.iter().copied().take(row)).collect::<Vec<_>>();
+        &tight
     };
-    let rgba = crate::texdec::to_rgba(name, width, height, &tight)?;
+    let rgba = crate::texdec::to_rgba(name, width, height, pixels)?;
     Ok(Tex { width, height, rgba })
 }
 
@@ -319,7 +323,7 @@ fn decode(mesh: &Path, rel: &str, log: &dyn Fn(String)) -> Option<Tex> {
 
 // Select the same tile for color and normal data before making the packed map.
 // Keep the cached source intact because other slots may use the opposite tile.
-fn material_pixels(t: &Tex, path: &str, atlas_back: Option<bool>) -> Tex {
+fn material_pixels(t: &Rc<Tex>, path: &str, atlas_back: Option<bool>) -> Rc<Tex> {
     if let Some(back) = atlas_back {
         if t.width == 2 * t.height && path.contains("_atlas_") {
             let bytes = t.height * 4;
@@ -328,16 +332,16 @@ fn material_pixels(t: &Tex, path: &str, atlas_back: Option<bool>) -> Tex {
             for row in t.rgba.chunks_exact(2 * bytes) {
                 rgba.extend_from_slice(&row[start..start + bytes]);
             }
-            return Tex { width: t.height, height: t.height, rgba };
+            return Rc::new(Tex { width: t.height, height: t.height, rgba });
         }
     }
-    Tex { width: t.width, height: t.height, rgba: t.rgba.clone() }
+    Rc::clone(t)
 }
 
 /// Nearest-neighbour resample of an RGBA image.
-fn resize(t: &Tex, w: usize, h: usize) -> Vec<u8> {
+fn resize(t: &Tex, w: usize, h: usize) -> Cow<'_, [u8]> {
     if t.width == w && t.height == h {
-        return t.rgba.clone();
+        return Cow::Borrowed(&t.rgba);
     }
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
@@ -346,7 +350,7 @@ fn resize(t: &Tex, w: usize, h: usize) -> Vec<u8> {
             out[(y * w + x) * 4..][..4].copy_from_slice(&t.rgba[s..s + 4]);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 // RE Mesh Editor's bent normal layout (blender_nodes_re_mdf.py,
@@ -409,7 +413,7 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
         log(format!("No .mdf2 file. Matched {} materials by texture filename.", inferred.len()));
         (dir.to_owned(), inferred)
     };
-    let mut cached: HashMap<String, Option<std::rc::Rc<Tex>>> = HashMap::new();
+    let mut cached: HashMap<String, Option<Rc<Tex>>> = HashMap::new();
     let mut shared = HashMap::<_, Material>::new();
     let mut missing_cloth = Vec::new();
     for (index, &(name, _)) in wanted.iter().enumerate() {
@@ -442,11 +446,11 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
             out.insert(name.to_lowercase(), material.clone());
             continue;
         }
-        let mut get = |rel: &Option<String>| -> Option<Tex> {
+        let mut get = |rel: &Option<String>| -> Option<Rc<Tex>> {
             let rel = rel.as_ref()?;
             let key = rel.to_lowercase();
             if !cached.contains_key(&key) {
-                cached.insert(key.clone(), decode(mesh, rel, log).map(std::rc::Rc::new));
+                cached.insert(key.clone(), decode(mesh, rel, log).map(Rc::new));
             }
             cached.get(&key)?.as_ref().map(|t| material_pixels(t, &key, m.atlas_back))
         };
@@ -454,35 +458,46 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
         let mut refs = Vec::new();
         let safe = |s: &str| s.replace(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'), "_");
         let path_of = |tag: &str, base: &str| cache.join(format!("{}_{}.png", safe(base), tag));
-        let albm = get(&albedo).map(|t| (t.width, t.height, t.rgba));
-        let nrmr = get(&normal).map(|t| (t.width, t.height, t.rgba));
+        let albm = get(&albedo);
+        let nrmr = get(&normal);
         let ao = if nrrc { None } else { get(&atos) };
-        if let (Some((w, h, px)), Some(l)) = (&albm, leaf(&albedo)) {
+        if let (Some(t), Some(l)) = (&albm, leaf(&albedo)) {
             let mut p = path_of("color", &l);
-            let opaque: Vec<u8> = px.chunks(4).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
-            let pixels = crate::cache::register(&mut p, *w, *h, opaque);
+            let mut opaque = t.rgba.clone();
+            for c in opaque.chunks_exact_mut(4) {
+                c[3] = 255;
+            }
+            let pixels = crate::cache::register(&mut p, t.width, t.height, opaque);
             refs.push(TextureRef { pixels: Some(pixels), parameter: "BaseColor".into(), name: l, game_path: albedo.clone().unwrap_or_default(), path: Some(p) });
         }
-        if let (Some((w, h, px)), Some(l)) = (&nrmr, leaf(&normal)) {
+        if let (Some(t), Some(l)) = (&nrmr, leaf(&normal)) {
+            let px = &t.rgba;
             let mut p = path_of("normal", &l);
-            let n: Vec<u8> = px
-                .chunks(4)
-                .flat_map(|c| {
-                    if nrrc {
-                        return nrrc_normal(c);
-                    }
-                    let (x, y) = (c[0] as f32 / 127.5 - 1.0, c[1] as f32 / 127.5 - 1.0);
+            // Only two bytes determine the normal. Compute each possible pair once.
+            static NRRC: std::sync::LazyLock<Vec<[u8; 4]>> = std::sync::LazyLock::new(|| {
+                (0..=u16::MAX).map(|v| nrrc_normal(&[0, (v >> 8) as u8, 0, v as u8])).collect()
+            });
+            static NRMR: std::sync::LazyLock<Vec<[u8; 4]>> = std::sync::LazyLock::new(|| {
+                (0..=u16::MAX).map(|v| {
+                    let [r, g] = v.to_be_bytes();
+                    let (x, y) = (r as f32 / 127.5 - 1.0, g as f32 / 127.5 - 1.0);
                     let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-                    [c[0], c[1], ((z * 0.5 + 0.5) * 255.0).round() as u8, 255]
-                })
-                .collect();
-            let pixels = crate::cache::register(&mut p, *w, *h, n);
+                    [r, g, ((z * 0.5 + 0.5) * 255.0).round() as u8, 255]
+                }).collect()
+            });
+            let (table, x, y) = if nrrc { (&*NRRC, 1, 3) } else { (&*NRMR, 0, 1) };
+            let mut n = Vec::with_capacity(px.len());
+            for c in px.chunks_exact(4) {
+                n.extend_from_slice(&table[c[x] as usize * 256 + c[y] as usize]);
+            }
+            let pixels = crate::cache::register(&mut p, t.width, t.height, n);
             refs.push(TextureRef { pixels: Some(pixels), parameter: "Normal".into(), name: l.clone(), game_path: normal.clone().unwrap_or_default(), path: Some(p) });
             // Packed: R occlusion, G roughness, B metal.
-            let (ow, oh) = (*w, *h);
+            let (ow, oh) = (t.width, t.height);
             let occ = ao.as_ref().map(|t| resize(t, ow, oh));
-            let met = albm.as_ref().map(|(aw, ah, a)| resize(&Tex { width: *aw, height: *ah, rgba: a.clone() }, ow, oh));
-            let orm: Vec<u8> = px.chunks_exact(4).enumerate().flat_map(|(i, pixel)| {
+            let met = albm.as_ref().map(|t| resize(t, ow, oh));
+            let mut orm = Vec::with_capacity(px.len());
+            for (i, pixel) in px.chunks_exact(4).enumerate() {
                 // Use cavity for local occlusion. SF6 ATOS can be an empty mask.
                 let (occlusion, roughness) = if nrrc {
                     (pixel[2], pixel[0])
@@ -493,8 +508,8 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
                     let alpha = m[i * 4 + 3];
                     if dielectric { 255 - alpha } else { alpha }
                 });
-                [occlusion, roughness, metallic, 255]
-            }).collect();
+                orm.extend_from_slice(&[occlusion, roughness, metallic, 255]);
+            }
             let mut p = path_of("orm", &l);
             let pixels = crate::cache::register(&mut p, ow, oh, orm);
             refs.push(TextureRef { pixels: Some(pixels), parameter: "ORM".into(), name: format!("{l}_orm"), game_path: String::new(), path: Some(p) });
@@ -575,7 +590,7 @@ mod tests {
 
     #[test]
     fn re7_atlas_tiles_keep_their_rows_and_leave_other_maps_alone() {
-        let t = Tex { width: 4, height: 2, rgba: (0..32).collect() };
+        let t = Rc::new(Tex { width: 4, height: 2, rgba: (0..32).collect() });
         let path = "face_atlas_albm.tex";
         assert_eq!(material_pixels(&t, path, Some(false)).rgba, (0..8).chain(16..24).collect::<Vec<_>>());
         assert_eq!(material_pixels(&t, path, Some(true)).rgba, (8..16).chain(24..32).collect::<Vec<_>>());
