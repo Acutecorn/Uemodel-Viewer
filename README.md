@@ -83,6 +83,12 @@ Add-ons are installed per Blender version, so install them in the one you will u
 
 ### 3. The bridge
 
+The quick way: in the app, open **Settings > Blender add-on > Install bridge add-on…**,
+pick the Blender version and press **Install**. It shows which versions already have
+the bridge and which bridge version, and can update an old copy. Then restart
+Blender and tick the add-on. Blender must have been started once so
+it has a settings folder. The manual way:
+
 1. Get `blender/uemodel_viewer_bridge.py` from this repository: open the file on
    GitHub and click **Download raw file**. The built `.exe` does not include it.
 2. In Blender: **Edit > Preferences > Add-ons**, arrow menu, **Install from Disk**,

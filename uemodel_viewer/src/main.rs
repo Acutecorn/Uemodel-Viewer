@@ -4,6 +4,7 @@
 mod appearance;
 mod assets;
 mod associate;
+mod blender_addon;
 mod bonenames;
 mod classic;
 mod bridge;

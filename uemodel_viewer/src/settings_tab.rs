@@ -2,7 +2,9 @@
 
 use crate::{
     appearance::{self, Appearance, Rgb},
-    associate, console,
+    associate,
+    blender_addon::{self, BlenderInstall, State},
+    console,
     settings::{self, Settings},
 };
 use eframe::egui;
@@ -16,6 +18,46 @@ pub struct SettingsTab {
     message: Option<Result<String, String>>,
     /// A change still to be written, once the mouse button is let go.
     unsaved: bool,
+    /// `Some` while the "install the Blender add-on" window is open.
+    blender: Option<BlenderDialog>,
+}
+
+struct BlenderDialog {
+    installs: Vec<BlenderInstall>,
+    selected: Option<usize>,
+    /// The outcome of the last install, shown in the window.
+    result: Option<Result<String, String>>,
+}
+
+impl BlenderDialog {
+    fn open() -> Self {
+        let installs = blender_addon::detect_default();
+        // Start on the newest version this add-on supports.
+        let selected = installs.iter().position(BlenderInstall::supported);
+        Self { installs, selected, result: None }
+    }
+
+    /// Re-read the folders, keeping the chosen version selected.
+    fn refresh(&mut self) {
+        let keep = self.selected.and_then(|i| self.installs.get(i)).map(|i| i.name.clone());
+        self.installs = blender_addon::detect_default();
+        self.selected = keep
+            .and_then(|name| self.installs.iter().position(|i| i.name == name))
+            .or_else(|| self.installs.iter().position(BlenderInstall::supported));
+    }
+}
+
+fn state_text(install: &BlenderInstall) -> String {
+    let installed = match &install.bridge {
+        blender_addon::Bridge::Installed(Some(v)) => format!("version {v}"),
+        _ => "unknown version".to_owned(),
+    };
+    match install.state() {
+        State::NotInstalled => "Not installed".to_owned(),
+        State::UpToDate => format!("Installed, {installed} (up to date)"),
+        State::Outdated => format!("Installed, {installed} (update available)"),
+        State::Newer => format!("Installed, {installed} (newer than this app's {})", blender_addon::bundled_version()),
+    }
 }
 
 impl SettingsTab {
@@ -71,6 +113,10 @@ impl SettingsTab {
         ui.add_space(16.0);
         ui.heading("Bone names for mirroring");
         self.bone_naming(ui);
+
+        ui.add_space(16.0);
+        ui.heading("Blender add-on");
+        self.blender_addon(ui);
 
         ui.add_space(16.0);
         ui.heading("Open model files with this app");
@@ -152,6 +198,80 @@ impl SettingsTab {
         if self.unsaved && !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none()) {
             self.unsaved = false;
             self.save();
+        }
+    }
+
+    fn blender_addon(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!(
+            "Send to Blender needs the UEModel Viewer Bridge add-on (version {} is built into this app).",
+            blender_addon::bundled_version()
+        ));
+        if ui.button("Install bridge add-on…").clicked() {
+            self.blender = Some(BlenderDialog::open());
+        }
+        self.blender_window(ui.ctx());
+    }
+
+    fn blender_window(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.blender else { return };
+        let mut open = true;
+        let mut install_now = None;
+        egui::Window::new("Install the Blender bridge add-on").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            if dialog.installs.is_empty() {
+                ui.label("No Blender settings folder was found. Start Blender once so it creates it, then press Refresh.");
+                if let Some(root) = blender_addon::config_root() {
+                    ui.label(format!("Looked in {}", root.display()));
+                }
+            } else {
+                ui.label("Choose the Blender version to install it in:");
+                for (i, install) in dialog.installs.iter().enumerate() {
+                    let text = format!("Blender {}: {}", install.name, state_text(install));
+                    let label = if install.supported() { text } else { format!("{text} (needs Blender 4.2 or newer)") };
+                    ui.add_enabled_ui(install.supported(), |ui| {
+                        ui.radio_value(&mut dialog.selected, Some(i), label);
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let chosen = dialog.selected.and_then(|i| dialog.installs.get(i));
+                let label = match chosen.map(BlenderInstall::state) {
+                    Some(State::NotInstalled) | None => "Install",
+                    Some(State::UpToDate) => "Reinstall",
+                    Some(_) => "Update",
+                };
+                if ui.add_enabled(chosen.is_some(), egui::Button::new(label)).clicked() {
+                    install_now = chosen.cloned();
+                }
+                if ui.button("Refresh").clicked() {
+                    dialog.refresh();
+                }
+            });
+            match &dialog.result {
+                Some(Ok(text)) => {
+                    ui.label(text);
+                }
+                Some(Err(text)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, text);
+                }
+                None => {}
+            }
+        });
+        if let Some(install) = install_now {
+            dialog.result = Some(match blender_addon::install(&install.addons_dir) {
+                Ok(path) => Ok(format!(
+                    "Installed in {}. Restart Blender, then tick \"UEModel Viewer Bridge\" in Edit > Preferences > Add-ons.",
+                    path.display()
+                )),
+                Err(e) => Err(format!("Could not install into {}: {e}", install.addons_dir.display())),
+            });
+            if let Some(Err(e)) = &dialog.result {
+                console::error(e.clone());
+            }
+            dialog.refresh();
+        }
+        if !open {
+            self.blender = None;
         }
     }
 
