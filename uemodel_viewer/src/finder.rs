@@ -852,6 +852,17 @@ impl Finder {
             let scroll_to = std::mem::take(&mut self.scroll_to_selected)
                 .then(|| visible.iter().position(|&i| Some(i) == self.selected))
                 .flatten();
+            // Keep the scrollbar and column handles out of the preview splitter's hit area.
+            let name_id = ui.id().with(("preview_name_width", stellar));
+            let name_width = ui.data(|d| d.get_temp::<f32>(name_id)).unwrap_or(220.0);
+            let mut budget = 0.0;
+            if self.preview {
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                ui.shrink_clip_rect(ui.max_rect());
+                let star = if stellar { 0.0 } else { row_height + 4.0 + ui.spacing().item_spacing.x };
+                budget = (ui.available_width() - star - 2.0 * ui.spacing().item_spacing.x
+                    - ui.spacing().scroll.allocated_width() - 2.0).max(0.0);
+            }
             let mut table = TableBuilder::new(ui)
                 .id_salt(dates)
                 .striped(!themed)
@@ -865,11 +876,21 @@ impl Finder {
             if themed {
                 table = table.cell_layout(egui::Layout::left_to_right(egui::Align::Center));
             }
-            table = table.column(Column::initial(if dates { 260.0 } else { 220.0 }).at_least(100.0).clip(true))
-                .column(Column::remainder().at_least(120.0).clip(true))
-                .column(Column::initial(110.0).at_least(60.0).clip(true));
             if dates {
-                table = table.column(Column::initial(145.0).at_least(120.0)).column(Column::initial(145.0).at_least(120.0));
+                table = table.column(Column::initial(260.0).at_least(100.0).clip(true))
+                    .column(Column::remainder().at_least(120.0).clip(true))
+                    .column(Column::initial(110.0).at_least(60.0).clip(true))
+                    .column(Column::initial(145.0).at_least(120.0)).column(Column::initial(145.0).at_least(120.0));
+            } else {
+                // egui keeps resized widths across frames. Only a trailing remainder
+                // automatically follows the panel, so reserve space for Tags first.
+                let scale = (budget / 280.0).min(1.0);
+                let name_max = (budget - 180.0 * scale).max(100.0 * scale);
+                let name = name_width.clamp(100.0 * scale, name_max);
+                let path_max = (budget - name - 60.0 * scale).max(120.0 * scale);
+                table = table.column(Column::initial(name).at_least(100.0 * scale).at_most(name_max).clip(true))
+                    .column(Column::initial((path_max - 50.0).max(120.0 * scale)).at_least(120.0 * scale).at_most(path_max).clip(true))
+                    .column(Column::remainder().at_least(60.0 * scale).clip(true));
             }
             if let Some(row) = scroll_to {
                 table = table.scroll_to_row(row, None);
@@ -914,6 +935,13 @@ impl Finder {
                     }
                 })
                 .body(|mut body| {
+                    if self.preview {
+                        let width = body.widths()[usize::from(!stellar)];
+                        if width != name_width {
+                            ctx.data_mut(|d| d.insert_temp(name_id, width));
+                            ctx.request_repaint();
+                        }
+                    }
                     let painter = body.ui_mut().painter().clone();
                     let half_gap = body.ui_mut().spacing().item_spacing * 0.5;
                     body.rows(row_height, visible.len(), |mut row| {
@@ -1141,6 +1169,43 @@ mod tests {
         while finder.receiver.is_some() {
             finder.poll(&ctx);
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn narrowing_the_file_list_keeps_tags_and_scrollbar_inside_the_splitter() {
+        let ctx = egui::Context::default();
+        let look = crate::appearance::Appearance { modern: true, ..Default::default() };
+        look.apply(&ctx);
+        theme::set(&ctx, true);
+        let mut finder = Finder::default();
+        for i in 0..100 {
+            finder.results.push(FoundFile {
+                name: format!("{i}.uemodel"), path: "models/character/body.uemodel".into(),
+                modified: None, created: None, key: i.to_string(), searched: String::new(),
+                top: String::new(), game: None, character: false,
+            });
+            finder.sorted_indices.push(i);
+        }
+        // The preview keeps its initial 600 points when the window narrows.
+        for frame in 0..9 {
+            let width = if frame < 2 { 1500.0 } else { 1150.0 };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 730.0))),
+                events: vec![egui::Event::PointerMoved(egui::pos2(550.0, 360.0))],
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                finder.show(ctx, look, |ui| { ui.allocate_space(ui.available_size()); });
+            });
+            if frame >= 5 {
+                assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeHorizontal);
+                let tags = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Tags" => Some(t.pos.x),
+                    _ => None,
+                });
+                assert!(tags.is_some_and(|x| x < 550.0 - 60.0));
+            }
         }
     }
 
