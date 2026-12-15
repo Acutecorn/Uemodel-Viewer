@@ -1,12 +1,8 @@
-//! Reader for RE Engine `.mesh` files:
-//! Resident Evil 2/3 remakes and Devil May Cry 5 (`.mesh.1808312334`,
-//! `.mesh.1808282334`, `.mesh.1902042334`), the Resident Evil 4 remake
-//! (`.mesh.221108797`) and Resident Evil 9 (`.mesh.250925211`).
+//! Reader for RE Engine `.mesh` files (Resident Evil 2/3 remakes, Devil May Cry 5:
+//! `.mesh.1808312334`, `.mesh.1808282334`, `.mesh.1902042334`).
 //!
 //! The layout follows the Noesis plugin by alphaZomega
-//! (https://github.com/alphazolam/fmt_RE_MESH-Noesis-Plugin), and for the
-//! later games its fork by AzurieWolf
-//! (https://github.com/AzurieWolf/fmt_RE_MESH-Noesis-Plugin-AzurieWolf).
+//! (https://github.com/alphazolam/fmt_RE_MESH-Noesis-Plugin).
 //! Only the first LOD group is read. Materials are named but have no textures,
 //! because those live in separate MDF files. Skin weights are kept for Blender.
 //! The engine is right handed with Y up and uses meters; the result is in
@@ -17,10 +13,8 @@ use anyhow::{anyhow, bail, ensure, Result};
 use glam::Mat4;
 
 const MAGIC: &[u8; 4] = b"MESH";
-/// The version numbers inside the files, one per layout.
-const VERSION_RE2: u32 = 386_270_720; // Also RE3 and DMC5.
-const VERSION_RE4: u32 = 220_822_879;
-const VERSION_RE9: u32 = 250_904_410;
+/// Meshes of Resident Evil 2/3 and Devil May Cry 5.
+const SUPPORTED_VERSION: u32 = 386_270_720;
 const SCALE: f32 = 100.0;
 
 pub fn is_mesh(bytes: &[u8]) -> bool {
@@ -82,39 +76,6 @@ fn half(h: u16) -> f32 {
     if s == 1 { -v } else { v }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Format {
-    Re2,
-    Re4,
-    Re9,
-}
-
-/// Where the header keeps the offsets of the tables.
-struct Header {
-    node_count: usize,
-    lods: u64,
-    bones: u64,
-    nodes: u64,
-    names: u64,
-    buffers: u64,
-}
-
-impl Header {
-    fn read(d: &[u8], format: Format) -> Result<Self> {
-        let u64_at = |p: u64| Cur::at(d, p)?.u64();
-        // Byte positions of: LODs, bones, node table, names, buffers.
-        let (count_at, at) = match format {
-            Format::Re2 => (18, [24, 48, 96, 120, 80]),
-            Format::Re4 => (20, [32, 104, 112, 144, 72]),
-            Format::Re9 => (20, [48, 120, 128, 152, 88]),
-        };
-        let mut c = Cur::at(d, count_at)?;
-        // RE9 uses the upper half of this field for something else.
-        let node_count = if format == Format::Re9 { c.u16()? as usize } else { c.u32()? as usize };
-        Ok(Self { node_count, lods: u64_at(at[0])?, bones: u64_at(at[1])?, nodes: u64_at(at[2])?, names: u64_at(at[3])?, buffers: u64_at(at[4])? })
-    }
-}
-
 struct Element {
     kind: u16,
     stride: usize,
@@ -133,13 +94,17 @@ struct Piece {
 pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     ensure!(is_mesh(d) && d.len() > 128, "not an RE Engine mesh");
     let mut c = Cur::at(d, 4)?;
-    let format = match c.u32()? {
-        VERSION_RE2 => Format::Re2,
-        VERSION_RE4 => Format::Re4,
-        VERSION_RE9 => Format::Re9,
-        version => bail!("this RE Engine mesh version ({version}) is not supported yet; only RE2, RE3, DMC5, RE4 and RE9 meshes are"),
-    };
-    let Header { node_count, lods: lod_offset, bones: bones_offset, nodes: nodes_offset, names: names_offset, buffers: buffers_offset } = Header::read(d, format)?;
+    let version = c.u32()?;
+    ensure!(
+        version == SUPPORTED_VERSION,
+        "this RE Engine mesh version ({version}) is not supported yet; only RE2, RE3 and DMC5 meshes are"
+    );
+    let node_count = Cur::at(d, 18)?.u32()? as usize;
+    let lod_offset = Cur::at(d, 24)?.u64()?;
+    let bones_offset = Cur::at(d, 48)?.u64()?;
+    let nodes_offset = Cur::at(d, 96)?.u64()?;
+    let names_offset = Cur::at(d, 120)?.u64()?;
+    let buffers_offset = Cur::at(d, 80)?.u64()?;
     ensure!(lod_offset != 0, "the mesh has no LODs");
     ensure!(node_count < 1 << 16, "mesh header looks corrupt");
 
@@ -147,20 +112,9 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     let mut c = Cur::at(d, buffers_offset)?;
     let element_offset = c.u64()?;
     let vertex_start = c.u64()? as usize;
-    let (face_start, vertex_size) = if format == Format::Re2 {
-        let face_start = c.u64()? as usize;
-        let vertex_size = c.u32()? as usize;
-        let _face_size = c.u32()?;
-        (face_start, vertex_size)
-    } else {
-        // Later files store one size for both buffers, then where the
-        // indices begin inside it.
-        c.u64()?;
-        let total_size = c.u32()? as usize;
-        let vertex_size = c.u32()? as usize;
-        ensure!(vertex_size <= total_size, "mesh buffers look corrupt");
-        (vertex_start.saturating_add(vertex_size), vertex_size)
-    };
+    let face_start = c.u64()? as usize;
+    let vertex_size = c.u32()? as usize;
+    let _face_size = c.u32()?;
     let _count_a = c.u16()?;
     let element_count = c.u16()? as usize;
     ensure!(vertex_start.checked_add(vertex_size).is_some_and(|e| e <= d.len()), "vertex buffer is outside the file");
@@ -187,11 +141,9 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     let (lod_groups, material_count, index_is_u32) = (counts[0] as usize, counts[1] as usize, counts[6] == 1);
     ensure!(lod_groups >= 1, "the mesh has no LODs");
     let mut c = Cur::at(d, lod_offset + 64)?;
-    let mut first_group = c.u64()?;
-    if format == Format::Re2 {
-        // One more step: the field points at the list of groups.
-        first_group = Cur::at(d, first_group)?.u64()?;
-    }
+    let table = c.u64()?;
+    let mut c = Cur::at(d, table)?;
+    let first_group = c.u64()?;
 
     let mut c = Cur::at(d, first_group)?;
     let mesh_count = c.u8()? as usize;
@@ -199,16 +151,6 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     c.f32()?;
     let mut c = Cur::at(d, c.u64()?)?;
     let mesh_offsets: Vec<u64> = (0..mesh_count).map(|_| c.u64()).collect::<Result<_>>()?;
-
-    // RE9 can keep vertices in a second file under `streaming/`.
-    let streams = if format == Format::Re9 {
-        match Cur::at(d, 160)?.u64()? {
-            0 => 0,
-            at => Cur::at(d, at)?.u32()?,
-        }
-    } else {
-        0
-    };
 
     let mut pieces: Vec<Piece> = Vec::new();
     for &offset in &mesh_offsets {
@@ -222,19 +164,10 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
         let mut raw = Vec::new();
         for _ in 0..submeshes {
             let material = c.u16()? as usize;
-            let buffer = c.u16()?;
-            if format == Format::Re9 {
-                ensure!(buffer == 0 || streams == 0, "this mesh keeps its geometry in a separate streaming file, which is not supported yet");
-                c.skip(4)?;
-            }
+            c.u16()?;
             let index_count = c.u32()? as usize;
             let first_index = c.u32()? as usize;
             let first_vertex = c.u32()? as usize;
-            c.skip(match format {
-                Format::Re2 => 0,
-                Format::Re4 => 8,
-                Format::Re9 => 12,
-            })?;
             raw.push((material, index_count, first_index, first_vertex));
         }
         let mesh_first_vertex = raw.first().map_or(0, |r| r.3);
@@ -312,18 +245,13 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
                         colors.push([255; 4]);
                     }
                 }
-                let mut list: Vec<(u16, f32)> = Vec::new();
+                let mut list = Vec::new();
                 if let Some(w) = weights_el.and_then(|e| vertices.get(v * e.stride + e.offset..)?.get(..16)) {
                     for k in 0..8 {
                         let weight = w[8 + k] as f32 / 255.0;
                         if weight > 0.0 {
                             if let Some(&bone) = bone_map.get(w[k] as usize) {
-                                // A bone can fill several slots (RE9 does this);
-                                // Blender would keep only one of them.
-                                match list.iter_mut().find(|l| l.0 == bone) {
-                                    Some(l) => l.1 += weight,
-                                    None => list.push((bone, weight)),
-                                }
+                                list.push((bone, weight));
                             }
                         }
                     }
@@ -432,106 +360,6 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn put(d: &mut [u8], at: usize, bytes: &[u8]) {
-        d[at..at + bytes.len()].copy_from_slice(bytes);
-    }
-
-    /// Two submeshes of one triangle each, skinned to one bone through two
-    /// weight slots, in the layout of the given version.
-    fn tiny(version: u32) -> Vec<u8> {
-        let mut d = vec![0u8; 0x800];
-        put(&mut d, 0, MAGIC);
-        put(&mut d, 4, &version.to_le_bytes());
-        let (count_at, at) = match version {
-            VERSION_RE2 => (18, [24, 48, 96, 120, 80]),
-            VERSION_RE4 => (20, [32, 104, 112, 144, 72]),
-            _ => (20, [48, 120, 128, 152, 88]),
-        };
-        let (lods, bones, nodes, names, buffers) = (0x100, 0x200, 0x300, 0x320, 0x400);
-        put(&mut d, count_at, &3u16.to_le_bytes()); // two materials, one bone
-        for (field, value) in at.into_iter().zip([lods, bones, nodes, names, buffers]) {
-            put(&mut d, field, &(value as u64).to_le_bytes());
-        }
-        // LOD header: one group, two materials, 16 bit indices.
-        put(&mut d, lods, &[1, 2]);
-        let group = 0x150;
-        if version == VERSION_RE2 {
-            put(&mut d, lods + 64, &0x148u64.to_le_bytes());
-            put(&mut d, 0x148, &(group as u64).to_le_bytes());
-        } else {
-            put(&mut d, lods + 64, &(group as u64).to_le_bytes());
-        }
-        put(&mut d, group, &[1]);
-        put(&mut d, group + 8, &0x160u64.to_le_bytes());
-        put(&mut d, 0x160, &0x170u64.to_le_bytes());
-        put(&mut d, 0x170, &[0, 2]);
-        put(&mut d, 0x178, &6u32.to_le_bytes());
-        let (record, fields) = match version {
-            VERSION_RE2 => (16, 4),
-            VERSION_RE4 => (24, 4),
-            _ => (32, 8),
-        };
-        for k in 0..2 {
-            let r = 0x180 + k * record;
-            put(&mut d, r, &(k as u16).to_le_bytes());
-            put(&mut d, r + fields, &3u32.to_le_bytes());
-            put(&mut d, r + fields + 4, &(k as u32 * 3).to_le_bytes());
-            put(&mut d, r + fields + 8, &(k as u32 * 3).to_le_bytes());
-        }
-        // One bone, mapped, with identity matrices.
-        put(&mut d, bones, &1u32.to_le_bytes());
-        put(&mut d, bones + 4, &1u32.to_le_bytes());
-        put(&mut d, bones + 16, &0x240u64.to_le_bytes());
-        put(&mut d, bones + 24, &0x260u64.to_le_bytes());
-        put(&mut d, 0x242, &(-1i16).to_le_bytes());
-        for i in 0..4 {
-            put(&mut d, 0x260 + i * 20, &1f32.to_le_bytes());
-        }
-        for (i, name) in ["first", "second", "root"].iter().enumerate() {
-            let text = 0x340 + i * 16;
-            put(&mut d, names + i * 8, &(text as u64).to_le_bytes());
-            put(&mut d, text, name.as_bytes());
-        }
-        put(&mut d, nodes, &[0, 0, 1, 0, 2, 0]);
-        // Positions then weights for six vertices, then six indices.
-        let (elements, start, size) = (0x440usize, 0x480usize, 6 * 12 + 6 * 16);
-        put(&mut d, buffers, &(elements as u64).to_le_bytes());
-        put(&mut d, buffers + 8, &(start as u64).to_le_bytes());
-        if version == VERSION_RE2 {
-            put(&mut d, buffers + 16, &((start + size) as u64).to_le_bytes());
-            put(&mut d, buffers + 24, &(size as u32).to_le_bytes());
-        } else {
-            put(&mut d, buffers + 24, &(size as u32 + 12).to_le_bytes());
-            put(&mut d, buffers + 28, &(size as u32).to_le_bytes());
-        }
-        put(&mut d, buffers + 34, &2u16.to_le_bytes());
-        put(&mut d, elements, &[0, 0, 12, 0, 0, 0, 0, 0]);
-        put(&mut d, elements + 8, &[4, 0, 16, 0, 72, 0, 0, 0]);
-        for v in 0..6 {
-            put(&mut d, start + v * 12, &(v as f32).to_le_bytes());
-            put(&mut d, start + 72 + v * 16 + 8, &[200, 55]);
-        }
-        for i in 0..6 {
-            put(&mut d, start + size + i * 2, &(i as u16 % 3).to_le_bytes());
-        }
-        d
-    }
-
-    #[test]
-    fn reads_every_layout() {
-        for version in [VERSION_RE2, VERSION_RE4, VERSION_RE9] {
-            let m = parse(&tiny(version), "tiny").unwrap();
-            let l = &m.lods[0];
-            assert_eq!(l.indices, [0, 1, 2, 3, 4, 5], "{version}");
-            let x: Vec<f32> = l.positions.iter().map(|p| p[0]).collect();
-            assert_eq!(x, [0.0, 100.0, 200.0, 300.0, 400.0, 500.0], "{version}");
-            let names: Vec<&str> = l.sections.iter().map(|s| s.material.as_str()).collect();
-            assert_eq!(names, ["first", "second"], "{version}");
-            assert_eq!(m.bones[0].name, "root", "{version}");
-            assert!(l.skin.iter().all(|s| *s == [(0, 1.0)]), "{version}: {:?}", l.skin);
-        }
-    }
 
     #[test]
     fn rejects_bad_files() {
