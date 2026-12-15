@@ -24,8 +24,6 @@ Search by name or path, filter by favorites or tags, and sort by name, path, dat
 - Load multiple parts together and inspect the skeleton and bone names.
 - Send the visible parts to Blender, with options to merge compatible skeletons and rename bones for mirroring.
 
-<details>
-
 
 ![Files tab](https://raw.githubusercontent.com/Acutecorn/Uemodel-Viewer/main/previews/filestab.png)
 
