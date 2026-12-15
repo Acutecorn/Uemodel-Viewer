@@ -1,12 +1,16 @@
 //! Pieces of the modern design: cards, title tags, the side bar's icons.
-//! The RE4 themes use the top navigation layout.
+//! The game themes use the top navigation layout.
 
-use crate::appearance::{Re4, TEAL};
+use crate::appearance::{GameTheme, TEAL};
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
+    let mut stellar = family.clone();
+    fonts.font_data.insert("stellar".into(), egui::FontData::from_static(include_bytes!("fonts/Rajdhani-SemiBold.ttf")).into());
+    stellar.insert(0, "stellar".into());
+    fonts.families.insert(egui::FontFamily::Name("stellar".into()), stellar);
     if let Some(dir) = std::env::var_os("WINDIR") {
         let path = std::path::PathBuf::from(dir).join("Fonts");
         if let Ok(data) = std::fs::read(path.join("georgia.ttf")).or_else(|_| std::fs::read(path.join("times.ttf"))) {
@@ -27,16 +31,27 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn backdrop(ctx: &egui::Context, game: Re4, cached: &mut Option<(Re4, egui::TextureHandle)>) {
+pub fn backdrop(ctx: &egui::Context, game: GameTheme, cached: &mut Option<(GameTheme, egui::TextureHandle)>) {
     if cached.as_ref().map(|(key, _)| *key) != Some(game) {
-        let bytes: &[u8] = match game {
-            Re4::Remake => include_bytes!("forest.jpg"),
-            Re4::Original => include_bytes!("case.jpg"),
+        let decode = |bytes: &[u8]| image::load_from_memory(bytes).expect("embedded backdrop").into_rgba8();
+        let image = match game {
+            GameTheme::Remake => decode(include_bytes!("forest.jpg")),
+            GameTheme::Original => decode(include_bytes!("case.jpg")),
+            GameTheme::StellarBlade => image::RgbaImage::from_fn(1600, 900, |x, y| {
+                let u = x as f32 / 1600.0;
+                let v = y as f32 / 900.0;
+                let sheen = (u * u * (1.0 - v) * 19.0) as u8;
+                let mut dot = 0;
+                if x % 5 < 2 && y % 5 < 2 {
+                    let field = (u * 15.0 + v * 6.0).cos() + (v * 21.0 - u * 7.0).sin();
+                    dot = ((field + 0.8).max(0.0) * 8.0) as u8;
+                }
+                image::Rgba([8 + sheen + dot / 3, 10 + sheen + dot, 12 + sheen + dot, 255])
+            }),
         };
-        let image = image::load_from_memory(bytes).expect("embedded backdrop").into_rgba8();
         let size = [image.width() as usize, image.height() as usize];
         let mut pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-        if game == Re4::Original {
+        if game == GameTheme::Original {
             // Keep a little of the case's patina under the neutral steel palette.
             for pixel in &mut pixels.pixels {
                 let gray = (u16::from(pixel.r()) + u16::from(pixel.g()) * 2 + u16::from(pixel.b())) / 4;
@@ -48,13 +63,34 @@ pub fn backdrop(ctx: &egui::Context, game: Re4, cached: &mut Option<(Re4, egui::
     }
     let (_, texture) = cached.as_ref().unwrap();
     let mut rect = ctx.available_rect();
-    if game == Re4::Remake {
+    if game == GameTheme::Remake {
         let size = texture.size_vec2();
         let scale = (rect.width() / size.x).max(rect.height() / size.y);
         rect = Rect::from_center_size(rect.center(), size * scale);
     }
     ctx.layer_painter(egui::LayerId::background()).with_clip_rect(ctx.available_rect())
         .image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+}
+
+pub fn stellar_row(rect: Rect, selected: bool, hovered: bool, highlight: Option<[u8; 3]>) -> Shape {
+    let mut layers = Vec::with_capacity(5);
+    if selected {
+        for (spread, alpha) in [(5.0, 24), (3.0, 50), (1.5, 125)] {
+            layers.push(Shape::rect_filled(rect.expand(spread), 6.0, Color32::from_rgba_unmultiplied(47, 144, 255, alpha)));
+        }
+    }
+    let fill = if selected {
+        let [r, g, b] = highlight.unwrap_or([247, 251, 255]);
+        Color32::from_rgb(r, g, b)
+    } else if hovered {
+        Color32::from_rgb(47, 51, 55)
+    } else {
+        Color32::from_rgb(32, 32, 33)
+    };
+    let edge = if selected { Color32::from_rgb(150, 208, 255) } else { Color32::from_gray(57) };
+    layers.push(Shape::rect_filled(rect, 5.0, fill));
+    layers.push(Shape::rect_stroke(rect, 5.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside));
+    Shape::Vec(layers)
 }
 
 /// Silver edges fade across a darker center. Tabs also catch light at the sides.

@@ -441,7 +441,7 @@ struct App {
     tab: Tab,
     finder: Finder,
     settings: SettingsTab,
-    backdrop: Option<(appearance::Re4, egui::TextureHandle)>,
+    backdrop: Option<(appearance::GameTheme, egui::TextureHandle)>,
     /// What the Viewer tab shows.
     scene: Stage,
     /// The model beside the file list.
@@ -903,7 +903,7 @@ impl App {
             }
             None => {
                 let mut size = ui.available_size();
-                let caption = self.settings.settings.appearance.re4.is_some() && !self.beside.parts.is_empty() && size.y > 240.0;
+                let caption = self.settings.settings.appearance.game_theme.is_some() && !self.beside.parts.is_empty() && size.y > 240.0;
                 if caption {
                     size.y -= 92.0;
                 }
@@ -913,14 +913,14 @@ impl App {
                 } else {
                     let mut options = self.view_options();
                     let look = self.settings.settings.appearance;
-                    if look.re4.is_some() && look.background.is_none() {
+                    if look.game_theme.is_some() && look.background.is_none() {
                         options.preserve_backdrop = true;
-                        if look.re4 == Some(appearance::Re4::Original) {
+                        if look.game_theme == Some(appearance::GameTheme::Original) {
                             options.grid = false;
                         }
                     }
                     self.beside.draw(ui, rect, &response, options, None);
-                    if self.settings.settings.appearance.re4 == Some(appearance::Re4::Original) {
+                    if self.settings.settings.appearance.game_theme == Some(appearance::GameTheme::Original) {
                         let part = &self.beside.parts[0];
                         theme::lod_gauge(ui, rect, part.lod, part.model.lods.len());
                     }
@@ -976,7 +976,7 @@ impl App {
             hint(ui, rect, "All parts are hidden");
         }
 
-        if self.settings.settings.appearance.re4 == Some(appearance::Re4::Original) {
+        if self.settings.settings.appearance.game_theme == Some(appearance::GameTheme::Original) {
             if let Some(part) = self.scene.parts.get(self.current) {
                 theme::lod_gauge(ui, rect, part.lod, part.model.lods.len());
             }
@@ -1054,7 +1054,7 @@ impl eframe::App for App {
             self.blender_status = Some(result);
         }
         let appearance = self.settings.settings.appearance;
-        let modern = appearance.modern && appearance.re4.is_none();
+        let modern = appearance.modern && appearance.game_theme.is_none();
         theme::set(ctx, modern);
         let parts = self.scene.parts.len();
         if modern {
@@ -1088,7 +1088,7 @@ impl eframe::App for App {
                 };
                 ui.label(egui::RichText::new(title).size(20.0).strong().color(ui.visuals().widgets.hovered.fg_stroke.color));
             });
-        } else if appearance.re4 == Some(appearance::Re4::Original) {
+        } else if appearance.game_theme == Some(appearance::GameTheme::Original) {
             egui::TopBottomPanel::top("original_tabs").frame(egui::Frame::NONE).show(ctx, |ui| {
                 let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
                 let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
@@ -1142,7 +1142,8 @@ impl eframe::App for App {
         } else {
             egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if appearance.re4 == Some(appearance::Re4::Remake) {
+                    let stellar = appearance.game_theme == Some(appearance::GameTheme::StellarBlade);
+                    if stellar || appearance.game_theme == Some(appearance::GameTheme::Remake) {
                         let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
                         let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
                                     (Some(Tab::Settings), "Settings"), (None, "Console")];
@@ -1150,7 +1151,9 @@ impl eframe::App for App {
                         let span = width.min(620.0);
                         let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::hover());
                         let p = ui.painter();
-                        p.line_segment([bar.left_top(), bar.right_top()], egui::Stroke::new(1.0, egui::Color32::from_gray(113)));
+                        if !stellar {
+                            p.line_segment([bar.left_top(), bar.right_top()], egui::Stroke::new(1.0, egui::Color32::from_gray(113)));
+                        }
                         for (i, (tab, label)) in tabs.into_iter().enumerate() {
                             let center = bar.center() + egui::vec2((i as f32 - 1.5) * span / 4.0, 0.0);
                             let rect = egui::Rect::from_center_size(center, egui::vec2(span / 4.0, bar.height()));
@@ -1163,13 +1166,20 @@ impl eframe::App for App {
                                 }
                             }
                             let active = tab.map_or(self.console_open, |tab| self.tab == tab);
-                            if active {
+                            if active && stellar {
+                                let line = rect.shrink2(egui::vec2(rect.width() * 0.12, 1.5));
+                                p.line_segment([line.left_bottom(), line.right_bottom()], egui::Stroke::new(3.0, egui::Color32::WHITE));
+                            } else if active {
                                 p.add(theme::remake_highlight(rect, true));
                             }
                             let bright = active || response.hovered() || response.has_focus();
                             let ink = if bright { egui::Color32::from_rgb(249, 248, 241) } else { egui::Color32::from_gray(174) };
                             let size = (rect.width() / (label.len() as f32 * 0.62)).clamp(12.0, 21.0);
-                            let font = egui::FontId::new(size, egui::FontFamily::Name("re4".into()));
+                            let font = if stellar {
+                                egui::FontId::new(size * 1.12, egui::FontFamily::Name("stellar".into()))
+                            } else {
+                                egui::FontId::new(size, egui::FontFamily::Name("re4".into()))
+                            };
                             p.text(center, egui::Align2::CENTER_CENTER, label, font, ink);
                         }
                         return;
@@ -1184,7 +1194,7 @@ impl eframe::App for App {
             });
         }
 
-        if let Some(game) = appearance.re4.filter(|_| appearance.background.is_none()) {
+        if let Some(game) = appearance.game_theme.filter(|_| appearance.background.is_none()) {
             theme::backdrop(ctx, game, &mut self.backdrop);
         } else {
             self.backdrop = None;

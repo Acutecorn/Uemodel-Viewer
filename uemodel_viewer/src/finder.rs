@@ -627,9 +627,10 @@ impl Finder {
         }
         let search_id = egui::Id::new("finder_search");
 
-        let game = look.re4;
+        let game = look.game_theme;
         let themed = game.is_some();
-        let silver_rows = game == Some(crate::appearance::Re4::Remake) && look.highlight.is_none();
+        let stellar = game == Some(crate::appearance::GameTheme::StellarBlade);
+        let silver_rows = game == Some(crate::appearance::GameTheme::Remake) && look.highlight.is_none();
         let pad = if themed { (ctx.available_rect().width() * 0.025).clamp(18.0, 48.0) as i8 } else { 0 };
         let mut preview = Some(preview);
         if themed && self.preview {
@@ -662,7 +663,9 @@ impl Finder {
             let shown = self.visible().len();
             if let Some(game) = game {
                 ui.horizontal(|ui| {
-                    let title = if game == crate::appearance::Re4::Original {
+                    let title = if stellar {
+                        egui::RichText::new("Files").color(egui::Color32::from_rgb(232, 156, 79))
+                    } else if game == crate::appearance::GameTheme::Original {
                         egui::RichText::new("Files").family(egui::FontFamily::Name("original".into()))
                     } else {
                         egui::RichText::new("FILES").family(egui::FontFamily::Proportional)
@@ -751,7 +754,7 @@ impl Finder {
                     self.refresh_sort();
                 }
                 ui.separator();
-                ui.checkbox(&mut self.favorites_only, "★ Favorites only");
+                ui.checkbox(&mut self.favorites_only, if stellar { "Favorites only" } else { "★ Favorites only" });
                 let tags = self.library.all_tags();
                 if self.tag_filter.as_ref().is_some_and(|t| !tags.contains(t)) {
                     self.tag_filter = None;
@@ -838,7 +841,7 @@ impl Finder {
             let visible = self.visible();
             // Rows grow with the font size.
             let text_height = ui.text_style_height(&egui::TextStyle::Body);
-            let row_height = (text_height + 10.0).max(24.0);
+            let row_height = if stellar { (text_height + 17.0).max(40.0) } else { (text_height + 10.0).max(24.0) };
             // Dates make way for the preview.
             let dates = !self.preview;
             let picked = self.picked_paths(&visible);
@@ -849,8 +852,12 @@ impl Finder {
                 .id_salt(dates)
                 .striped(!themed)
                 .resizable(true)
-                .sense(egui::Sense::click())
-                .column(Column::exact(row_height + 4.0));
+                .sense(egui::Sense::click());
+            if stellar {
+                table = table.id_salt(("stellar", dates));
+            } else {
+                table = table.column(Column::exact(row_height + 4.0));
+            }
             if themed {
                 table = table.cell_layout(egui::Layout::left_to_right(egui::Align::Center));
             }
@@ -887,9 +894,11 @@ impl Finder {
                             }
                         });
                     };
-                    header.col(|ui| {
-                        ui.label("★");
-                    });
+                    if !stellar {
+                        header.col(|ui| {
+                            ui.label("★");
+                        });
+                    }
                     sortable(&mut header, COLUMNS[0].0, COLUMNS[0].1);
                     sortable(&mut header, COLUMNS[1].0, COLUMNS[1].1);
                     header.col(|ui| {
@@ -909,26 +918,41 @@ impl Finder {
                         let favorite = self.is_favorite(index);
                         let selected = self.picked.contains(&index);
                         // Reserve a layer below the labels until all column bounds are known.
-                        let silver = (silver_rows && selected).then(|| painter.add(egui::Shape::Noop));
-                        row.set_selected(selected && !silver_rows);
+                        let background = (stellar || silver_rows && selected).then(|| painter.add(egui::Shape::Noop));
+                        row.set_selected(selected && !silver_rows && !stellar);
                         // Not selectable, so clicks reach the row.
                         let text = |ui: &mut egui::Ui, text: String| {
                             let mut label = egui::RichText::new(text);
-                            if silver_rows && selected {
+                            if stellar && selected {
+                                let ink = if look.highlight.is_some() {
+                                    ui.visuals().selection.stroke.color
+                                } else {
+                                    egui::Color32::from_rgb(22, 36, 52)
+                                };
+                                label = label.color(ink);
+                            } else if silver_rows && selected {
                                 label = label.color(egui::Color32::WHITE);
                             }
                             ui.add(egui::Label::new(label).selectable(false).truncate());
                         };
                         let mut cells = egui::Rect::NOTHING;
+                        if !stellar {
+                            row.col(|ui| {
+                                cells = ui.max_rect();
+                                let star = egui::RichText::new(if favorite { "★" } else { "☆" });
+                                let star = if themed && favorite { star.color(ui.visuals().selection.stroke.color) } else { star };
+                                if ui.add(egui::Button::new(star).frame(false)).on_hover_text("Favorite (S)").clicked() {
+                                    action = Some(Action::ToggleFavorite(index));
+                                }
+                            });
+                        }
                         row.col(|ui| {
-                            cells = ui.max_rect();
-                            let star = egui::RichText::new(if favorite { "★" } else { "☆" });
-                            let star = if themed && favorite { star.color(ui.visuals().selection.stroke.color) } else { star };
-                            if ui.add(egui::Button::new(star).frame(false)).on_hover_text("Favorite (S)").clicked() {
-                                action = Some(Action::ToggleFavorite(index));
+                            if stellar {
+                                cells = ui.max_rect();
+                                ui.add_space(13.0);
                             }
+                            text(ui, item.name.clone());
                         });
-                        row.col(|ui| text(ui, item.name.clone()));
                         row.col(|ui| text(ui, item.path.display().to_string()));
                         row.col(|ui| {
                             cells = cells.union(ui.max_rect());
@@ -946,8 +970,13 @@ impl Finder {
                             // Match egui_extras' gapless cell fill, clipped to the scrolling body.
                             let r = cells.expand2(half_gap);
                             let visuals = &response.ctx.style().visuals;
-                            if let Some(layer) = silver {
-                                painter.set(layer, theme::remake_highlight(r.shrink2(egui::vec2(0.0, 1.0)), false));
+                            if let Some(layer) = background {
+                                let shape = if stellar {
+                                    theme::stellar_row(r.shrink2(egui::vec2(4.0, 3.5)), selected, response.hovered(), look.highlight)
+                                } else {
+                                    theme::remake_highlight(r.shrink2(egui::vec2(0.0, 1.0)), false)
+                                };
+                                painter.set(layer, shape);
                             } else if selected {
                                 painter.rect_stroke(r, 0.0, visuals.selection.stroke, egui::StrokeKind::Inside);
                             } else {

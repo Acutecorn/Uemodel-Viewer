@@ -13,9 +13,10 @@ const MIN_CONTRAST: f32 = 2.0;
 pub type Rgb = [u8; 3];
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub enum Re4 {
+pub enum GameTheme {
     Remake,
     Original,
+    StellarBlade,
 }
 
 /// `None` keeps what the theme (light or dark, following Windows) uses.
@@ -28,13 +29,13 @@ pub struct Appearance {
     pub highlight: Option<Rgb>,
     /// The flat dark-teal design: side bar, cards and a teal accent.
     pub modern: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub re4: Option<Re4>,
+    #[serde(rename = "re4", skip_serializing_if = "Option::is_none")]
+    pub game_theme: Option<GameTheme>,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None, modern: true, re4: None }
+        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None, modern: true, game_theme: None }
     }
 }
 
@@ -166,18 +167,23 @@ impl Appearance {
             round_and_tint(&mut style.visuals, self.background.is_none());
         }
 
-        if let Some(game) = self.re4 {
+        if let Some(game) = self.game_theme {
+            let stellar = game == GameTheme::StellarBlade;
             for font in style.text_styles.values_mut() {
                 if font.family == egui::FontFamily::Proportional {
-                    font.family = egui::FontFamily::Name("re4".into());
+                    font.family = egui::FontFamily::Name(if stellar { "stellar" } else { "re4" }.into());
+                    if stellar {
+                        font.size *= 1.16;
+                    }
                 }
             }
             style.spacing.button_padding = egui::vec2(10.0, 4.0);
             style.spacing.item_spacing = egui::vec2(9.0, 6.0);
             let v = &mut style.visuals;
             let (base, trim, accent, selected) = match game {
-                Re4::Remake => ([7, 15, 24], [75, 83, 90], [222, 221, 211], [64, 69, 74]),
-                Re4::Original => ([27, 27, 26], [106, 103, 94], [190, 186, 149], [78, 79, 58]),
+                GameTheme::StellarBlade => ([10, 13, 16], [59, 64, 69], [114, 186, 255], [40, 73, 100]),
+                GameTheme::Remake => ([7, 15, 24], [75, 83, 90], [222, 221, 211], [64, 69, 74]),
+                GameTheme::Original => ([27, 27, 26], [106, 103, 94], [190, 186, 149], [78, 79, 58]),
             };
             let edge = egui::Stroke::new(1.0, color(trim));
             let glow = egui::Stroke::new(1.0, color(accent));
@@ -189,14 +195,18 @@ impl Appearance {
                 v.extreme_bg_color = mix(color(base), Color32::BLACK, 0.5);
                 v.window_stroke = edge;
                 v.widgets.noninteractive.bg_stroke = edge;
-                v.widgets.noninteractive.fg_stroke.color = color(if game == Re4::Original { [203, 201, 189] } else { [190, 195, 198] });
+                v.widgets.noninteractive.fg_stroke.color = color(if game == GameTheme::Original { [203, 201, 189] } else { [190, 195, 198] });
                 let w = &mut v.widgets;
                 for widget in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-                    widget.fg_stroke.color = color(if game == Re4::Original { [224, 221, 206] } else { [234, 234, 229] });
+                    widget.fg_stroke.color = color(if game == GameTheme::Original { [224, 221, 206] } else { [234, 234, 229] });
                     widget.corner_radius = egui::CornerRadius::same(2);
                     widget.bg_stroke = glow;
                     widget.bg_fill = color(selected);
                     widget.weak_bg_fill = color(selected);
+                }
+                if stellar {
+                    w.noninteractive.fg_stroke.color = color([213, 217, 220]);
+                    v.panel_fill = color(base).gamma_multiply(0.26);
                 }
                 w.inactive.bg_stroke = edge;
                 w.inactive.bg_fill = mix(color(base), color(trim), 0.2);
@@ -238,8 +248,9 @@ impl Appearance {
     pub fn view_background(&self) -> [f32; 3] {
         match self.background {
             Some(rgb) => rgb.map(|c| f32::from(c) / 255.0 * 0.85),
-            None if self.re4 == Some(Re4::Remake) => [0.028, 0.064, 0.101],
-            None if self.re4 == Some(Re4::Original) => [0.093, 0.093, 0.09],
+            None if self.game_theme == Some(GameTheme::StellarBlade) => [0.04, 0.05, 0.06],
+            None if self.game_theme == Some(GameTheme::Remake) => [0.028, 0.064, 0.101],
+            None if self.game_theme == Some(GameTheme::Original) => [0.093, 0.093, 0.09],
             None if self.modern => [0.059, 0.071, 0.094],
             None => [0.105, 0.115, 0.13],
         }
@@ -254,10 +265,12 @@ mod tests {
     fn theme_settings_round_trip() {
         for modern in [true, false] {
             let old: Appearance = serde_json::from_value(serde_json::json!({"modern": modern})).unwrap();
-            assert!(old.modern == modern && old.re4.is_none());
+            assert!(old.modern == modern && old.game_theme.is_none());
         }
-        for game in [Re4::Remake, Re4::Original] {
-            let look = Appearance { modern: false, re4: Some(game), ..Default::default() };
+        let saved: Appearance = serde_json::from_str(r#"{"modern":false,"re4":"Original"}"#).unwrap();
+        assert!(saved.game_theme == Some(GameTheme::Original));
+        for game in [GameTheme::Remake, GameTheme::Original, GameTheme::StellarBlade] {
+            let look = Appearance { modern: false, game_theme: Some(game), ..Default::default() };
             let saved = serde_json::to_string(&look).unwrap();
             assert!(serde_json::from_str::<Appearance>(&saved).unwrap() == look);
             assert!(look.style(Theme::Light).visuals.dark_mode);
