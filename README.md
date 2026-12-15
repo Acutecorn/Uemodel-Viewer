@@ -6,14 +6,23 @@ I made this tool after extracting so many meshes that finding the right one beca
 
 > I built this app with help from Claude. OpenAI Codex assisted with the cache changes and documentation.
 
-[Supported formats](#supported-formats) · [Viewer controls](#controls) · [Cache settings](#cache-settings) · [Send to Blender](#send-to-blender) · [Credits](#credits)
+[Supported formats](#supported-formats) · [Viewer controls](#controls) · [Cache settings](#cache-settings) · [Blender Bridge (Send model to Blender)](#blender-bridge-send-model-to-blender) · [Credits](#credits)
 
 ## Getting started
 
-1. Open **Files** and choose a folder of extracted models. To reuse your FModel export folder, choose **Settings > Default folder > Use FModel's folder**.
-2. Search by name and preview a model beside the list. Double-click it to open it in **3D Viewer**.
-3. Select a material to inspect its textures. For Unreal exports, keep the material JSON and texture folders in their original relative locations so the viewer can find them.
-4. To open a file directly, drop it on the window or choose **Open model**. For Windows file associations, see **Settings > Open model files with this app**.
+### Files tab
+
+Choose a folder to scan it and its subfolders for `.uemodel`, `.psk` and `.pskx` files. The **Format** menu lets you choose which file types appear in the list.
+
+Search by name or path, filter by favorites or tags, and sort by name, path, date modified or date created. With **Preview** enabled, click a file to see the model beside the list. **Double-click a file to open it in the 3D Viewer.**
+
+### 3D Viewer tab
+
+- Rotate, pan and zoom to inspect the model from any angle.
+- Switch between levels of detail (LODs) and view the wireframe, normals, UVs or vertex colors.
+- Show or hide materials and change their color, normal and packed textures.
+- Load multiple parts together and inspect the skeleton and bone names.
+- Send the visible parts to Blender, with options to merge compatible skeletons and rename bones for mirroring.
 
 <details>
 <summary>See the Files tab and 3D viewer (screenshots from main)</summary>
@@ -33,6 +42,8 @@ cargo run --release --manifest-path .\uemodel_viewer\Cargo.toml
 cargo run --release --manifest-path .\uemodel_viewer\Cargo.toml -- "C:\Models\example.uemodel"
 ```
 
+Or download the prebuilt Windows executable from [Releases](https://github.com/Acutecorn/Uemodel-Viewer/releases).
+
 ## Controls
 
 | Action | Input |
@@ -47,8 +58,9 @@ cargo run --release --manifest-path .\uemodel_viewer\Cargo.toml -- "C:\Models\ex
 - **Find and organize models.** Filter by format, star a selection with **S**, add tags and filter by favorites or tags. **Export CSV…** saves the list with paths, dates, favorites and tags. The library lives in `%APPDATA%\UEModelPreviewer\library.json` on Windows.
 - **Inspect geometry.** Select a level of detail (LOD), hide individual materials, and switch between textured, solid, normals, UV checker and vertex color views. Toggle wireframe, backface culling, the floor grid and the reference skeleton.
 - **Check materials.** Override color, normal and packed maps by hand. Enable alpha cutout to hide transparent pixels.
-- **Assemble characters.** Preview multiple pieces together, inspect bone names and send visible parts to Blender with an optional shared armature.
-- **Customize the viewer.** Change colors and backgrounds in **Settings > Appearance**, or choose the RE4 Original, RE4 Remake or Stellar Blade theme.
+- **[Load a model in parts](#models-in-several-parts)** — Preview a character’s head, body, hair and outfit together, even when a game like Aion 2 exports them as separate files.
+- **[Merge bones into one skeleton](#merge-skeletons)** — Give compatible parts a shared armature in Blender while keeping each mesh separate.
+- **[Rename bones for mirroring](#bone-names-and-mirroring)** — Convert left and right bone names to Blender’s `.L` and `.R` suffixes for mirrored posing.
 
 ## Supported formats
 
@@ -71,15 +83,15 @@ from the file itself, so the file extension number does not matter.
 
 | Games | Mesh | Material (`.mdf2`) | Checked on real files |
 |---|---|---|---|
-| RE7, RE2 remake, RE3 remake, DMC5 | Yes | Yes | No |
-| RE2/3/7 ray tracing versions | Yes | Yes | No |
-| Resident Evil Village / ReVerse | Yes | Yes | Mesh and textures |
+| RE7, RE2 remake, RE3 remake, DMC5 | Yes | Yes | Yes |
+| RE2/3/7 ray tracing versions | Yes | Yes | Yes |
+| Resident Evil Village / ReVerse | Yes | Yes | Yes |
 | Monster Hunter Rise, Rise Sunbreak | Yes | Yes | No |
 | Resident Evil 4 remake | Yes | Yes (`.mdf2.31` to `.50`) | Mesh, materials and textures |
-| ExoPrimal, Street Fighter 6, Apollo Justice, Dragon's Dogma 2 | Yes | Yes | No |
-| Dead Rising Deluxe Remaster | Yes | Yes | No |
+| Street Fighter 6 | Yes | Yes | Yes |
+| Dead Rising Deluxe Remaster | Needs testing | Needs testing | Needs testing |
 | Resident Evil 9 | Yes | Yes (`.mdf2.51` and newer) | Textures only |
-| Monster Hunter Wilds, MH Stories 3, Pragmata | Yes | Yes | No |
+| Monster Hunter Wilds, MH Stories 3, Pragmata | Needs testing | Needs testing | Needs testing |
 
 "Checked" means tried on real game files. The other rows follow the Noesis plugin's layouts and
 have only been checked against built-in tests, so please report any file that does not load.
@@ -115,8 +127,7 @@ in one folder, so you tell the app where they are.
 
 ## Models in several parts
 
-Some games export a character as separate head, body and hair files. The
-viewer can show them together.
+For an Aion 2 character, you can start with the body, then add the head, hair and clothing to check how the pieces fit together.
 
 - Select the files in the **Files** tab and press **Open in viewer**, or add them
   one by one with **Add to viewer**.
@@ -126,15 +137,13 @@ viewer can show them together.
   materials, untick it to hide it, or press ✖ to remove it.
 - **Send to Blender** sends the ticked parts together. Each stays a separate mesh.
 
-**Merge skeletons** gives all the parts one armature in Blender, built by bone
-name. It can be ticked when the parts' skeletons match. A bone found in two parts
-must have the same parent in both, and the parts must share more than a root bone.
-A part may have extra bones, such as hair or skirt bones. If the box is greyed
-out, the text under it says why. Where a shared bone sits in a different place in
-two parts, the first part's position is kept.
+The viewer keeps each part in its original position. In Blender, parts that use the same material name share that material.
 
-Parts are placed where their files put them. The app does not move or attach them.
-Materials with the same name in two parts become one material in Blender.
+### Merge skeletons
+
+Select **Merge skeletons** in **3D Viewer**, then click **Send to Blender**. The bridge matches bones by name and creates a single armature for the selected parts. Each part keeps its own mesh and any extra bones, such as those for hair or a skirt.
+
+The parts must share at least one bone besides the root, and shared bones must have the same parent. If a shared bone has different positions across parts, the bridge uses the first part’s position. If the checkbox is disabled, the message below it explains why.
 
 ## Bone names and mirroring
 
@@ -182,7 +191,7 @@ The choices are independent and apply to new loads. For example, choose **RAM** 
 - With persistence disabled, the app waits for a pending Blender transfer to finish, then deletes the entire cache folder on normal exit. A crash or forced shutdown can leave files behind.
 - Bridge **1.7.1** packs generated textures into Blender so they remain available after cleanup. Update the bridge before relying on this behavior. Save your Blender project to keep the packed images.
 
-## Send to Blender
+## Blender Bridge (Send model to Blender)
 
 ### Requirements
 
@@ -262,18 +271,24 @@ The app's **Console** shows the reason.
 ### Format and rendering references
 
 - [UEFormat](https://github.com/h4lfheart/UEFormat) by h4lfheart (GPL-3.0). The format documentation and Blender importer informed the [UEModel reader](uemodel_viewer/src/uemodel.rs).
-- [io_scene_psk_psa](https://github.com/DarklightGames/io_scene_psk_psa) by DarklightGames (GPL-3.0). The [ActorX reader and writer](uemodel_viewer/src/psk.rs) follow its coordinate and bone conventions.
-- [CUE4Parse](https://github.com/FabianFG/CUE4Parse) (Apache-2.0) provided the layout reference for the [IoStore reader](uemodel_viewer/src/ucas.rs).
+- [io_scene_psk_psa](https://github.com/DarklightGames/io_scene_psk_psa) by DarklightGames, maintained by [Colin Basnett](https://github.com/DarklightGames/io_scene_psk_psa/blob/master/io_scene_psk_psa/blender_manifest.toml) (GPL-3.0-or-later). The [ActorX reader and writer](uemodel_viewer/src/psk.rs) follow its coordinate and bone conventions.
+- [CUE4Parse](https://github.com/FabianFG/CUE4Parse) by FabianFG and contributors (Apache-2.0) provided the layout reference for the [IoStore reader](uemodel_viewer/src/ucas.rs).
 - NSACloud's [RE Mesh Editor](https://github.com/NSACloud/RE-Mesh-Editor) provided the reference for [NRRC normal and roughness decoding](https://github.com/NSACloud/RE-Mesh-Editor/blob/main/modules/mdf/blender_nodes_re_mdf.py#L111-L282) and [dielectric mask inversion](https://github.com/NSACloud/RE-Mesh-Editor/blob/main/modules/mdf/blender_re_mesh_mdf.py#L1475-L1479).
-- alphaZomega's [fmt_RE_MESH Noesis plugin](https://github.com/alphazolam/fmt_RE_MESH-Noesis-Plugin) and [AzurieWolf's fork](https://github.com/AzurieWolf/fmt_RE_MESH-Noesis-Plugin-AzurieWolf) document the layouts used by the [RE Engine mesh reader](uemodel_viewer/src/remesh.rs) and [material and texture reader](uemodel_viewer/src/retex.rs). The fork covers newer game layouts.
+- alphaZomega's [fmt_RE_MESH Noesis plugin](https://github.com/alphazolam/fmt_RE_MESH-Noesis-Plugin) and [AzurieWolf's fork](https://github.com/AzurieWolf/fmt_RE_MESH-Noesis-Plugin-AzurieWolf) for Rich Whitehouse's Noesis document the layouts used by the [RE Engine mesh reader](uemodel_viewer/src/remesh.rs) and [material and texture reader](uemodel_viewer/src/retex.rs). The fork covers newer game layouts.
 - Contributors to the “Ultimate file list” threads on [Resident Evil Modding](https://residentevilmodding.boards.net) documented folder and naming conventions used by the [character filter](uemodel_viewer/src/regames.rs).
-- Christian Schüler's *Normal Mapping Without Precomputed Tangents* describes the method used in the [viewport shader](uemodel_viewer/src/viewport.rs).
+- Christian Schüler's [*Normal Mapping Without Precomputed Tangents*](https://www.thetenthplanet.de/archives/1180) describes the method used in the [viewport shader](uemodel_viewer/src/viewport.rs).
+
+### Export tools and typography
+
+- [FModel](https://github.com/4sval/FModel) by 4sval and contributors exports Unreal assets. [UE Viewer (UModel)](https://github.com/gildor2/UEViewer) by Konstantin Nosov (Gildor) also exports ActorX meshes the viewer can read. The [folder detection code](uemodel_viewer/src/settings.rs) also reads FModel's export settings.
+- Indian Type Foundry created **Rajdhani SemiBold**, the typeface bundled with the Stellar Blade theme. The repository includes its [SIL Open Font License 1.1](uemodel_viewer/src/fonts/OFL.txt).
 
 ### Libraries used by the app
 
-- [egui and eframe](https://github.com/emilk/egui) provide the desktop interface. [glam](https://crates.io/crates/glam) handles 3D math.
-- [image](https://crates.io/crates/image) reads and writes images. [bcdec_rs](https://crates.io/crates/bcdec_rs) decodes BC1–BC7 textures. [gdeflate](https://crates.io/crates/gdeflate) provides bindings to the libdeflate GDeflate code used for newer RE Engine textures.
-- [ruzstd](https://crates.io/crates/ruzstd), [flate2](https://crates.io/crates/flate2) and [oozextract](https://crates.io/crates/oozextract) handle Zstd, zlib/GZIP and Oodle compression formats.
-- [Serde](https://serde.rs/) and [bincode](https://crates.io/crates/bincode) serialize decoded data for the optional disk cache.
+- **Interface and rendering.** Emil Ernerfeldt and the [egui contributors](https://github.com/emilk/egui) provide egui, eframe and egui_extras. [glam](https://github.com/bitshifter/glam-rs) by Cameron Hart handles 3D math. [bytemuck](https://github.com/Lokathor/bytemuck) by Lokathor helps transfer vertex data to the GPU.
+- **Textures.** The [image-rs developers](https://github.com/image-rs/image) provide the image codecs. ScanMountGoat's [bcdec_rs](https://crates.io/crates/bcdec_rs) ports [iOrange's bcdec](https://github.com/iOrange/bcdec) to Rust for BC1–BC7 decoding. Lorenz and Marlon Klaus provide the [GDeflate bindings](https://github.com/projectkml/gdeflate-rs) used for compressed RE Engine textures.
+- **Decompression.** [ruzstd](https://github.com/KillingSpark/zstd-rs) by Moritz Borcherding handles Zstd. [flate2](https://github.com/rust-lang/flate2-rs) by Alex Crichton, Josh Triplett and contributors handles zlib and GZIP. [oozextract](https://github.com/lvlvllvlvllvlvl/oozextract) provides Oodle decompression.
+- **File browser.** Andrew Gallant's [walkdir](https://github.com/BurntSushi/walkdir) and [csv](https://github.com/BurntSushi/rust-csv) support folder scans and CSV exports. [Chrono](https://github.com/chronotope/chrono) formats file dates, and [rfd](https://github.com/PolyMeilex/rfd) by PolyMeilex provides native dialogs.
+- **Settings, cache and build tools.** [Serde](https://serde.rs/), [serde_json](https://github.com/serde-rs/json) and [bincode](https://crates.io/crates/bincode) handle saved data. David Tolnay's [anyhow](https://github.com/dtolnay/anyhow) provides error handling. [winresource](https://crates.io/crates/winresource) by Max Resch embeds Windows resources.
 
 See [Cargo.toml](uemodel_viewer/Cargo.toml) for direct dependencies and [Cargo.lock](uemodel_viewer/Cargo.lock) for the versions used by this build.
