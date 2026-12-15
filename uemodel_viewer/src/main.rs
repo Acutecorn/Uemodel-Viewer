@@ -661,7 +661,13 @@ impl App {
     fn choose_files() -> Option<Vec<PathBuf>> {
         rfd::FileDialog::new()
             .add_filter("Models", &["uemodel", "pskx", "psk", "obj", "fbx", "ucas"])
-            .add_filter("RE Engine mesh", &["1902042334", "1808312334", "1808282334"])
+            .add_filter("RE Engine mesh", &[
+    "1902042334",
+    "1808312334",
+    "1808282334",
+    "221108797",
+    "250925211"
+])
             .pick_files()
     }
 
