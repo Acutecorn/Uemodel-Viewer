@@ -25,7 +25,7 @@ Search by name or path, filter by favorites or tags, and sort by name, path, dat
 - Send the visible parts to Blender, with options to merge compatible skeletons and rename bones for mirroring.
 
 <details>
-<summary>See the Files tab and 3D viewer (screenshots from main)</summary>
+
 
 ![Files tab](https://raw.githubusercontent.com/Acutecorn/Uemodel-Viewer/main/previews/filestab.png)
 
