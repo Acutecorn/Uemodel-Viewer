@@ -2,8 +2,8 @@
 //!
 //! A `.mesh` only names its materials. The `.mdf2` file next to it lists, for
 //! each material, the `.tex` files it uses, and this module reads that list,
-//! finds the textures on disk and decodes them to PNG files the viewer can
-//! load. Layouts follow the Noesis plugin by alphaZomega.
+//! finds the textures on disk and decodes them to RGBA. Without an MDF,
+//! try matching local filenames. Layouts follow the Noesis plugin by alphaZomega.
 
 use crate::assets::{Material, TextureRef};
 use anyhow::{anyhow, bail, ensure, Result};
@@ -321,18 +321,47 @@ fn resize(t: &Tex, w: usize, h: usize) -> Vec<u8> {
 /// the alpha of `NRMR` and the metal in the alpha of `ALBM`.
 pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn Fn(String)) -> HashMap<String, Material> {
     let mut out = HashMap::new();
-    let Some((mdf_path, version)) = find_mdf(mesh) else {
-        log("No .mdf2 material file next to the mesh, so there are no textures to load.".into());
-        return out;
-    };
-    let mdf = match std::fs::read(&mdf_path).map_err(anyhow::Error::from).and_then(|b| parse_mdf(&b, version)) {
-        Ok(m) => m,
-        Err(e) => {
-            log(format!("Could not read {}: {e:#}", mdf_path.display()));
-            return out;
+    let (mdf_path, mdf) = if let Some((path, version)) = find_mdf(mesh) {
+        match std::fs::read(&path).map_err(anyhow::Error::from).and_then(|b| parse_mdf(&b, version)) {
+            Ok(m) => {
+                log(format!("Materials from {}", path.display()));
+                (path, m)
+            }
+            Err(e) => {
+                log(format!("Could not read {}: {e:#}", path.display()));
+                return out;
+            }
         }
+    } else {
+        // Some variants ship only <mesh>_<slot>_<map>.tex.N beside the mesh.
+        let Some(dir) = mesh.parent() else { return out };
+        let stem = mesh.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let stem = stem.split(".mesh").next().unwrap_or_default();
+        let files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().to_lowercase().split_once(".tex.").map(|(base, _)| base.to_owned()))
+            .collect();
+        let mut inferred = Vec::new();
+        for &(name, _) in wanted {
+            let lower = name.to_lowercase();
+            let slot = lower.strip_prefix("m_").unwrap_or(&lower);
+            let mut base = format!("{stem}_{slot}");
+            if slot == "glove" && !files.contains(&format!("{base}_albm")) {
+                base = format!("{stem}_hand");
+            }
+            let mut textures = Vec::new();
+            for (suffix, kind) in [("albm", "BaseMetalMap"), ("nrmr", "NormalRoughnessMap"), ("atos", "AlphaTranslucentOcclusionSSSMap")] {
+                let file = format!("{base}_{suffix}");
+                if files.contains(&file) {
+                    textures.push((kind.to_owned(), format!("{file}.tex")));
+                }
+            }
+            if !textures.is_empty() {
+                inferred.push(MdfMaterial { name: name.to_owned(), textures });
+            }
+        }
+        log(format!("No .mdf2 file. Matched {} materials by texture filename.", inferred.len()));
+        (dir.to_owned(), inferred)
     };
-    log(format!("Materials from {}", mdf_path.display()));
     let mut cached: HashMap<String, Option<std::rc::Rc<Tex>>> = HashMap::new();
     for (index, &(name, _)) in wanted.iter().enumerate() {
         // By name; when the counts agree, by position.
@@ -545,6 +574,21 @@ mod tests {
         assert!(crate::cache::image(refs[0].path.as_ref().unwrap()).is_some());
         assert!(refs[0].pixels.is_some());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn matches_local_maps_without_an_mdf() {
+        let dir = std::env::temp_dir().join(format!("retex_loose_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["pl01_body_ALBM.tex.11", "pl01_hand_albm.tex.11", "pl02_leg_albm.tex.11"] {
+            std::fs::write(dir.join(file), tex()).unwrap();
+        }
+        let wanted = [("m_body", ""), ("m_glove", ""), ("m_leg", "")];
+        let found = materials(&dir.join("pl01.mesh.1808282334"), &wanted, &dir.join("cache"), &|_| {});
+        assert!(found["m_body"].textures[0].pixels.is_some());
+        assert_eq!(found["m_glove"].textures[0].name, "pl01_hand_albm");
+        assert!(!found.contains_key("m_leg"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

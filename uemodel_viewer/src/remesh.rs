@@ -479,6 +479,22 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     Ok(Model { name: name.to_owned(), format: "RE Engine mesh".into(), lods: vec![lod], bones })
 }
 
+/// In the viewer's left-handed coordinates an inward-facing hull has
+/// positive signed volume. Center it first so placement does not affect open seams.
+pub fn inverted_shell(lod: &Lod, material: &str) -> bool {
+    let Some(section) = lod.sections.iter().find(|s| s.material == material) else { return false };
+    let indices = &lod.indices[section.first_index..section.first_index + section.index_count];
+    if indices.len() < 12 {
+        return false;
+    }
+    let point = |i: u32| glam::Vec3::from(lod.positions[i as usize]);
+    let center = indices.iter().map(|&i| point(i)).sum::<glam::Vec3>() / indices.len() as f32;
+    indices.chunks_exact(3).map(|t| {
+        let [a, b, c] = [0, 1, 2].map(|i| point(t[i]) - center);
+        a.dot(b.cross(c))
+    }).sum::<f32>() > 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +596,19 @@ mod tests {
             put(&mut d, start + size + i * 2, &(i as u16 % 3).to_le_bytes());
         }
         d
+    }
+
+    #[test]
+    fn distinguishes_inverted_shells_from_outward_faces() {
+        let mut lod = Lod {
+            positions: vec![[1., 1., 1.], [2., 1., 1.], [1., 2., 1.], [1., 1., 2.]],
+            indices: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3],
+            sections: vec![Section { material: "layer".into(), material_path: String::new(), first_index: 0, index_count: 12 }],
+            ..Default::default()
+        };
+        assert!(inverted_shell(&lod, "layer"));
+        lod.indices.reverse();
+        assert!(!inverted_shell(&lod, "layer"));
     }
 
     #[test]

@@ -85,7 +85,21 @@ impl Part {
         if is_mesh {
             let cache = cache::root().join(format!("re_{:x}", cache::hash(path)));
             let materials = |names: &[(&str, &str)]| retex::materials(path, names, &cache, &|m| console::warn(m));
-            return Self::from_model_with(path, model, Some(&materials));
+            let mut part = Self::from_model_with(path, model, Some(&materials))?;
+            // Some stylized meshes use an inverted black shell for outlines.
+            // With two-sided rendering it covers the textured surface underneath.
+            let lod = &part.model.lods[0];
+            for slot in &mut part.slots {
+                let Some(color) = slot.color_map.as_deref().and_then(cache::image) else { continue };
+                if !color.pixels().all(|p| p.0[..3] == [0, 0, 0]) {
+                    continue;
+                }
+                if remesh::inverted_shell(lod, &slot.name) {
+                    slot.visible = false;
+                    console::info(format!("{}: hidden black outline layer. Enable it in Materials to show it.", slot.name));
+                }
+            }
+            return Ok(part);
         }
         Self::from_model(path, model)
     }
@@ -1362,4 +1376,20 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn preview_outline_sample_if_provided() {
+    let Ok(path) = std::env::var("RE_OUTLINE_SAMPLE") else { return };
+    let part = Part::load(Path::new(&path)).unwrap();
+    for name in ["m_body", "m_leg", "m_hand", "m_glove"] {
+        let slot = part.slots.iter().find(|s| s.name == name).unwrap();
+        assert_eq!(slot.visible, matches!(name, "m_body" | "m_leg"), "{name}");
+        for map in [&slot.color_map, &slot.normal_map, &slot.packed_map] {
+            let pixels = map.as_deref().and_then(cache::image).unwrap();
+            assert!(pixels.width() > 0);
+        }
+        println!("{name} visible={} color={:?}", slot.visible, slot.color_map);
+    }
 }
