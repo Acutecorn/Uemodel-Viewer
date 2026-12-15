@@ -76,7 +76,7 @@ impl Format {
             Self::UeModel => ".uemodel",
             Self::Pskx => ".pskx / .psk",
             Self::Both => "Both",
-            Self::ReEngine => "RE Engine only",
+            Self::ReEngine => ".mesh",
         }
     }
 
@@ -1147,7 +1147,7 @@ mod tests {
     #[test]
     fn format_menu_tracks_settings_and_validates_restored_sessions() {
         assert_eq!(Format::options(false).map(Format::label), [".uemodel", ".pskx / .psk", "Both"]);
-        assert_eq!(Format::options(true).map(Format::label), [".uemodel", ".pskx / .psk", "RE Engine only"]);
+        assert_eq!(Format::options(true).map(Format::label), [".uemodel", ".pskx / .psk", ".mesh"]);
         let mut finder = Finder::default();
         let mut settings = ReSettings::default();
         finder.remember("reengine", &[]);

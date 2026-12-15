@@ -229,7 +229,7 @@ impl SettingsTab {
         note(ui, "Bones that start with one of these are renamed the way Blender wants for mirroring: Bip001-L-Hand becomes Hand.L, and Bip001-R-Hand becomes Hand.R.");
         let before = self.settings.bones.clone();
         let naming = &mut self.settings.bones;
-        ui.checkbox(&mut naming.enabled, "Rename bones (also switched in the Viewer toolbar)");
+        ui.checkbox(&mut naming.enabled, "Rename bones (also switched in the 3D Viewer toolbar)");
         ui.add_enabled(naming.enabled, egui::Checkbox::new(&mut naming.align_axes, "Also match left/right bone axes (Blender)"))
             .on_hover_text("Rotates the right bones to mirror the left ones, so that X mirror posing also mirrors the Y and Z rotations.");
         egui::Grid::new("bone_naming").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {

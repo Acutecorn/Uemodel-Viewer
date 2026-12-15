@@ -1082,7 +1082,7 @@ impl eframe::App for App {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for (tab, icon, label) in [
                         (Tab::Files, theme::Icon::Folder, "Files"),
-                        (Tab::Viewer, theme::Icon::Cube, "Viewer"),
+                        (Tab::Viewer, theme::Icon::Cube, "3D Viewer"),
                         (Tab::Settings, theme::Icon::Gear, "Settings"),
                     ] {
                         let badge = (tab == Tab::Viewer).then_some(parts);
@@ -1099,14 +1099,14 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("title").frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(egui::Margin { left: 14, right: 14, top: 10, bottom: 2 })).show(ctx, |ui| {
                 let title = match self.tab {
                     Tab::Files => "Files",
-                    Tab::Viewer => "Viewer",
+                    Tab::Viewer => "3D Viewer",
                     Tab::Settings => "Settings",
                 };
                 ui.label(egui::RichText::new(title).size(20.0).strong().color(ui.visuals().widgets.hovered.fg_stroke.color));
             });
         } else if appearance.game_theme == Some(appearance::GameTheme::Original) {
             egui::TopBottomPanel::top("original_tabs").frame(egui::Frame::NONE).show(ctx, |ui| {
-                let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
+                let viewer = if parts > 1 { format!("3D Viewer ({parts})") } else { "3D Viewer".to_owned() };
                 let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
                             (Some(Tab::Settings), "Settings"), (None, "Console")];
                 let width = ui.available_width();
@@ -1160,7 +1160,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     let stellar = appearance.game_theme == Some(appearance::GameTheme::StellarBlade);
                     if stellar || appearance.game_theme == Some(appearance::GameTheme::Remake) {
-                        let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
+                        let viewer = if parts > 1 { format!("3D Viewer ({parts})") } else { "3D Viewer".to_owned() };
                         let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
                                     (Some(Tab::Settings), "Settings"), (None, "Console")];
                         let width = ui.available_width();
@@ -1201,7 +1201,7 @@ impl eframe::App for App {
                         return;
                     }
                     ui.selectable_value(&mut self.tab, Tab::Files, "Files");
-                    let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
+                    let viewer = if parts > 1 { format!("3D Viewer ({parts})") } else { "3D Viewer".to_owned() };
                     ui.selectable_value(&mut self.tab, Tab::Viewer, viewer);
                     ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                     ui.separator();
