@@ -30,7 +30,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 pub fn backdrop(ctx: &egui::Context, game: Re4, cached: &mut Option<(Re4, egui::TextureHandle)>) {
     if cached.as_ref().map(|(key, _)| *key) != Some(game) {
         let bytes: &[u8] = match game {
-            Re4::Remake => include_bytes!("village.jpg"),
+            Re4::Remake => include_bytes!("forest.jpg"),
             Re4::Original => include_bytes!("case.jpg"),
         };
         let image = image::load_from_memory(bytes).expect("embedded backdrop").into_rgba8();
@@ -55,6 +55,36 @@ pub fn backdrop(ctx: &egui::Context, game: Re4, cached: &mut Option<(Re4, egui::
     }
     ctx.layer_painter(egui::LayerId::background()).with_clip_rect(ctx.available_rect())
         .image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+}
+
+/// Silver edges fade across a darker center. Tabs also catch light at the sides.
+pub fn remake_highlight(rect: Rect, tab: bool) -> Shape {
+    let mut mesh = egui::Mesh::default();
+    let columns = if tab { 16_u32 } else { 48_u32 };
+    for (row, (y, light)) in [(0.0, 0.94), (0.04, 0.62), (0.17, 0.36), (0.38, 0.09),
+                              (0.55, 0.04), (0.76, 0.21), (0.96, 0.54), (1.0, 0.83)].into_iter().enumerate() {
+        for col in 0..=columns {
+            let x = col as f32 / columns as f32;
+            let edge = x.min(1.0 - x);
+            let grain = ((col * 37 + row as u32 * 13) % 23) as f32 / 100.0;
+            let value = if tab {
+                light * 0.35 + (1.0 - edge * 9.0).max(0.0) * 0.43
+            } else {
+                light * (0.85 + grain)
+            };
+            let tint = |base: f32| (base + 186.0 * value) as u8;
+            let alpha = if tab { 218 } else { (232.0 * (edge * 17.0).min(1.0)) as u8 };
+            let color = Color32::from_rgba_unmultiplied(tint(21.0), tint(23.0), tint(25.0), alpha);
+            mesh.colored_vertex(rect.min + Vec2::new(x * rect.width(), y * rect.height()), color);
+            if row > 0 && col > 0 {
+                let i = row as u32 * (columns + 1) + col;
+                let above = i - columns - 1;
+                mesh.add_triangle(above - 1, above, i);
+                mesh.add_triangle(above - 1, i, i - 1);
+            }
+        }
+    }
+    Shape::mesh(mesh)
 }
 
 pub fn lod_gauge(ui: &Ui, rect: Rect, lod: usize, count: usize) {

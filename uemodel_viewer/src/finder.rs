@@ -612,7 +612,7 @@ impl Finder {
 
     /// Draw the tab. `preview` draws the model beside the list. Returns what
     /// the user asked to do with a model, if anything.
-    pub fn show(&mut self, ctx: &egui::Context, game: Option<crate::appearance::Re4>, preview: impl FnOnce(&mut egui::Ui)) -> Option<Request> {
+    pub fn show(&mut self, ctx: &egui::Context, look: crate::appearance::Appearance, preview: impl FnOnce(&mut egui::Ui)) -> Option<Request> {
         let mut action = None;
         if self.pending_scan {
             match self.root.clone() {
@@ -627,7 +627,9 @@ impl Finder {
         }
         let search_id = egui::Id::new("finder_search");
 
+        let game = look.re4;
         let themed = game.is_some();
+        let silver_rows = game == Some(crate::appearance::Re4::Remake) && look.highlight.is_none();
         let pad = if themed { (ctx.available_rect().width() * 0.025).clamp(18.0, 48.0) as i8 } else { 0 };
         let mut preview = Some(preview);
         if themed && self.preview {
@@ -660,8 +662,12 @@ impl Finder {
             let shown = self.visible().len();
             if let Some(game) = game {
                 ui.horizontal(|ui| {
-                    let title = egui::RichText::new("Files").size(33.0).strong();
-                    ui.label(if game == crate::appearance::Re4::Original { title.family(egui::FontFamily::Name("original".into())) } else { title });
+                    let title = if game == crate::appearance::Re4::Original {
+                        egui::RichText::new("Files").family(egui::FontFamily::Name("original".into()))
+                    } else {
+                        egui::RichText::new("FILES").family(egui::FontFamily::Proportional)
+                    };
+                    ui.label(title.size(33.0).strong());
                     ui.label(format!("  ·  {shown} results"));
                 });
                 ui.separator();
@@ -901,10 +907,17 @@ impl Finder {
                         let index = visible[row.index()];
                         let item = &self.results[index];
                         let favorite = self.is_favorite(index);
-                        row.set_selected(self.picked.contains(&index));
+                        let selected = self.picked.contains(&index);
+                        // Reserve a layer below the labels until all column bounds are known.
+                        let silver = (silver_rows && selected).then(|| painter.add(egui::Shape::Noop));
+                        row.set_selected(selected && !silver_rows);
                         // Not selectable, so clicks reach the row.
                         let text = |ui: &mut egui::Ui, text: String| {
-                            ui.add(egui::Label::new(text).selectable(false).truncate());
+                            let mut label = egui::RichText::new(text);
+                            if silver_rows && selected {
+                                label = label.color(egui::Color32::WHITE);
+                            }
+                            ui.add(egui::Label::new(label).selectable(false).truncate());
                         };
                         let mut cells = egui::Rect::NOTHING;
                         row.col(|ui| {
@@ -933,7 +946,9 @@ impl Finder {
                             // Match egui_extras' gapless cell fill, clipped to the scrolling body.
                             let r = cells.expand2(half_gap);
                             let visuals = &response.ctx.style().visuals;
-                            if self.picked.contains(&index) {
+                            if let Some(layer) = silver {
+                                painter.set(layer, theme::remake_highlight(r.shrink2(egui::vec2(0.0, 1.0)), false));
+                            } else if selected {
                                 painter.rect_stroke(r, 0.0, visuals.selection.stroke, egui::StrokeKind::Inside);
                             } else {
                                 painter.line_segment([r.left_bottom(), r.right_bottom()], visuals.widgets.noninteractive.bg_stroke);

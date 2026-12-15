@@ -915,7 +915,9 @@ impl App {
                     let look = self.settings.settings.appearance;
                     if look.re4.is_some() && look.background.is_none() {
                         options.preserve_backdrop = true;
-                        options.grid = false;
+                        if look.re4 == Some(appearance::Re4::Original) {
+                            options.grid = false;
+                        }
                     }
                     self.beside.draw(ui, rect, &response, options, None);
                     if self.settings.settings.appearance.re4 == Some(appearance::Re4::Original) {
@@ -1141,29 +1143,35 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if appearance.re4 == Some(appearance::Re4::Remake) {
-                        ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
-                        ui.add_space(12.0);
-                        if ui.available_width() > 740.0 {
-                            ui.label(egui::RichText::new("✥   UEModel Previewer").size(21.0));
-                            ui.add_space((ui.available_width() * 0.5 - 310.0).max(0.0));
-                        }
-                        ui.separator();
-                        for (tab, label) in [(Tab::Files, "Files"), (Tab::Viewer, "Viewer"), (Tab::Settings, "Settings")] {
-                            let title = if tab == Tab::Viewer && parts > 1 { format!("Viewer ({parts})") } else { label.to_owned() };
-                            let title = egui::RichText::new(title).size(22.0);
-                            let response = ui.add(egui::Button::new(title).selected(self.tab == tab).frame(false));
+                        let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
+                        let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
+                                    (Some(Tab::Settings), "Settings"), (None, "Console")];
+                        let width = ui.available_width();
+                        let span = width.min(620.0);
+                        let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.line_segment([bar.left_top(), bar.right_top()], egui::Stroke::new(1.0, egui::Color32::from_gray(113)));
+                        for (i, (tab, label)) in tabs.into_iter().enumerate() {
+                            let center = bar.center() + egui::vec2((i as f32 - 1.5) * span / 4.0, 0.0);
+                            let rect = egui::Rect::from_center_size(center, egui::vec2(span / 4.0, bar.height()));
+                            let response = ui.interact(rect, ui.id().with(i), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                             if response.clicked() {
-                                self.tab = tab;
+                                if let Some(tab) = tab {
+                                    self.tab = tab;
+                                } else {
+                                    self.console_open = !self.console_open;
+                                }
                             }
-                            if self.tab == tab {
-                                let r = response.rect;
-                                let accent = ui.visuals().selection.stroke.color;
-                                ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0, accent));
-                                ui.painter().circle_filled(r.center_bottom(), 2.5, accent);
+                            let active = tab.map_or(self.console_open, |tab| self.tab == tab);
+                            if active {
+                                p.add(theme::remake_highlight(rect, true));
                             }
+                            let bright = active || response.hovered() || response.has_focus();
+                            let ink = if bright { egui::Color32::from_rgb(249, 248, 241) } else { egui::Color32::from_gray(174) };
+                            let size = (rect.width() / (label.len() as f32 * 0.62)).clamp(12.0, 21.0);
+                            let font = egui::FontId::new(size, egui::FontFamily::Name("re4".into()));
+                            p.text(center, egui::Align2::CENTER_CENTER, label, font, ink);
                         }
-                        ui.separator();
-                        ui.toggle_value(&mut self.console_open, "Console");
                         return;
                     }
                     ui.selectable_value(&mut self.tab, Tab::Files, "Files");
@@ -1211,7 +1219,7 @@ impl eframe::App for App {
             Tab::Files => {
                 // Taken out so that the list can draw the preview, which needs `self`.
                 let mut finder = std::mem::take(&mut self.finder);
-                let request = finder.show(ctx, appearance.re4, |ui| self.preview_pane(ui));
+                let request = finder.show(ctx, appearance, |ui| self.preview_pane(ui));
                 self.finder = finder;
                 match request {
                     Some(Request::Open(paths)) => {

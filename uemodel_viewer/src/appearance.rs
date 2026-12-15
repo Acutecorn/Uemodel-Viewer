@@ -176,7 +176,7 @@ impl Appearance {
             style.spacing.item_spacing = egui::vec2(9.0, 6.0);
             let v = &mut style.visuals;
             let (base, trim, accent, selected) = match game {
-                Re4::Remake => ([13, 19, 26], [125, 113, 95], [255, 190, 108], [99, 58, 28]),
+                Re4::Remake => ([7, 15, 24], [75, 83, 90], [222, 221, 211], [64, 69, 74]),
                 Re4::Original => ([27, 27, 26], [106, 103, 94], [190, 186, 149], [78, 79, 58]),
             };
             let edge = egui::Stroke::new(1.0, color(trim));
@@ -189,10 +189,10 @@ impl Appearance {
                 v.extreme_bg_color = mix(color(base), Color32::BLACK, 0.5);
                 v.window_stroke = edge;
                 v.widgets.noninteractive.bg_stroke = edge;
-                v.widgets.noninteractive.fg_stroke.color = color(if game == Re4::Original { [203, 201, 189] } else { [226, 216, 195] });
+                v.widgets.noninteractive.fg_stroke.color = color(if game == Re4::Original { [203, 201, 189] } else { [190, 195, 198] });
                 let w = &mut v.widgets;
                 for widget in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-                    widget.fg_stroke.color = color(if game == Re4::Original { [224, 221, 206] } else { [248, 237, 213] });
+                    widget.fg_stroke.color = color(if game == Re4::Original { [224, 221, 206] } else { [234, 234, 229] });
                     widget.corner_radius = egui::CornerRadius::same(2);
                     widget.bg_stroke = glow;
                     widget.bg_fill = color(selected);
@@ -238,7 +238,7 @@ impl Appearance {
     pub fn view_background(&self) -> [f32; 3] {
         match self.background {
             Some(rgb) => rgb.map(|c| f32::from(c) / 255.0 * 0.85),
-            None if self.re4 == Some(Re4::Remake) => [0.055, 0.075, 0.102],
+            None if self.re4 == Some(Re4::Remake) => [0.028, 0.064, 0.101],
             None if self.re4 == Some(Re4::Original) => [0.093, 0.093, 0.09],
             None if self.modern => [0.059, 0.071, 0.094],
             None => [0.105, 0.115, 0.13],
