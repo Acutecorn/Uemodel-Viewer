@@ -1,7 +1,7 @@
 //! The "Settings" tab.
 
 use crate::{
-    appearance::{self, Appearance, Rgb},
+    appearance::{self, Appearance, Re4, Rgb},
     associate,
     blender_addon::{self, BlenderInstall, State},
     console,
@@ -128,8 +128,21 @@ impl SettingsTab {
         let look = &mut self.settings.appearance;
         let visuals = ui.visuals().clone();
         egui::Grid::new("appearance").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-            ui.label("Modern design");
-            ui.checkbox(&mut look.modern, "Side bar, cards and a teal accent").on_hover_text("Turn off for the plain classic look");
+            ui.label("Theme");
+            let themes = [
+                ("Modern", true, None),
+                ("Classic", false, None),
+                ("RE4 Remake", false, Some(Re4::Remake)),
+                ("RE4 Original", false, Some(Re4::Original)),
+            ];
+            let mut choice = (look.modern && look.re4.is_none(), look.re4);
+            let current = themes.iter().find(|(_, modern, game)| (*modern, *game) == choice).unwrap();
+            egui::ComboBox::from_id_salt("theme").selected_text(current.0).show_ui(ui, |ui| {
+                for (label, modern, game) in themes {
+                    ui.selectable_value(&mut choice, (modern, game), label);
+                }
+            });
+            (look.modern, look.re4) = choice;
             ui.end_row();
             ui.label("Font size");
             ui.horizontal(|ui| {
@@ -151,7 +164,7 @@ impl SettingsTab {
             ui.label("The font color is too close to the app color, so it is not being used.");
         }
         if ui.button("Reset appearance").clicked() {
-            *look = Appearance { modern: look.modern, ..Appearance::default() };
+            *look = Appearance { modern: look.modern, re4: look.re4, ..Appearance::default() };
         }
 
         if *look != before {

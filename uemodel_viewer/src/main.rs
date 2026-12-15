@@ -441,6 +441,7 @@ struct App {
     tab: Tab,
     finder: Finder,
     settings: SettingsTab,
+    village: Option<egui::TextureHandle>,
     /// What the Viewer tab shows.
     scene: Stage,
     /// The model beside the file list.
@@ -907,6 +908,10 @@ impl App {
                 } else {
                     let options = self.view_options();
                     self.beside.draw(ui, rect, &response, options, None);
+                    if self.settings.settings.appearance.re4 == Some(appearance::Re4::Original) {
+                        let part = &self.beside.parts[0];
+                        theme::lod_gauge(ui, rect, part.lod, part.model.lods.len());
+                    }
                 }
             }
         }
@@ -947,6 +952,12 @@ impl App {
         self.scene.draw(ui, rect, &response, options, self.show_bone_names.then_some(&naming));
         if self.scene.parts.iter().all(|p| !p.visible) {
             hint(ui, rect, "All parts are hidden");
+        }
+
+        if self.settings.settings.appearance.re4 == Some(appearance::Re4::Original) {
+            if let Some(part) = self.scene.parts.get(self.current) {
+                theme::lod_gauge(ui, rect, part.lod, part.model.lods.len());
+            }
         }
 
         // The 3D view stays dark unless the app color is changed.
@@ -1020,7 +1031,13 @@ impl eframe::App for App {
             }
             self.blender_status = Some(result);
         }
-        let modern = self.settings.settings.appearance.modern;
+        let appearance = self.settings.settings.appearance;
+        let modern = appearance.modern && appearance.re4.is_none();
+        if let Some(game) = appearance.re4.filter(|_| appearance.background.is_none()) {
+            theme::backdrop(ctx, game, &mut self.village);
+        } else {
+            self.village = None;
+        }
         theme::set(ctx, modern);
         let parts = self.scene.parts.len();
         if modern {
@@ -1057,6 +1074,30 @@ impl eframe::App for App {
         } else {
             egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    if let Some(game) = appearance.re4 {
+                        ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
+                        ui.strong("UEModel Previewer");
+                        ui.separator();
+                        for (tab, label) in [(Tab::Files, "Files"), (Tab::Viewer, "Viewer"), (Tab::Settings, "Settings")] {
+                            let title = if tab == Tab::Viewer && parts > 1 { format!("Viewer ({parts})") } else { label.to_owned() };
+                            let title = egui::RichText::new(title).size(18.0);
+                            let original = game == appearance::Re4::Original;
+                            let title = if original { title.italics() } else { title };
+                            let response = ui.add(egui::Button::new(title).selected(self.tab == tab).frame(original));
+                            if response.clicked() {
+                                self.tab = tab;
+                            }
+                            if self.tab == tab {
+                                let r = response.rect;
+                                let accent = ui.visuals().selection.stroke.color;
+                                ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0, accent));
+                                ui.painter().circle_filled(r.center_bottom(), 2.5, accent);
+                            }
+                        }
+                        ui.separator();
+                        ui.toggle_value(&mut self.console_open, "Console");
+                        return;
+                    }
                     ui.selectable_value(&mut self.tab, Tab::Files, "Files");
                     let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
                     ui.selectable_value(&mut self.tab, Tab::Viewer, viewer);
@@ -1173,6 +1214,7 @@ fn main() -> eframe::Result<()> {
                 session: session.clone(),
                 finder: Finder::load(),
                 settings: SettingsTab::load(),
+                village: None,
                 scene: Stage::new(gl)?,
                 beside: Stage::new(gl)?,
                 current: 0,

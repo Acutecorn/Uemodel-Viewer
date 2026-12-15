@@ -12,6 +12,12 @@ const MIN_CONTRAST: f32 = 2.0;
 
 pub type Rgb = [u8; 3];
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Re4 {
+    Remake,
+    Original,
+}
+
 /// `None` keeps what the theme (light or dark, following Windows) uses.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,11 +28,13 @@ pub struct Appearance {
     pub highlight: Option<Rgb>,
     /// The flat dark-teal design: side bar, cards and a teal accent.
     pub modern: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub re4: Option<Re4>,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None, modern: true }
+        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None, modern: true, re4: None }
     }
 }
 
@@ -158,6 +166,40 @@ impl Appearance {
             round_and_tint(&mut style.visuals, self.background.is_none());
         }
 
+        if let Some(game) = self.re4 {
+            let v = &mut style.visuals;
+            let (base, trim, accent, selected) = match game {
+                Re4::Remake => ([13, 19, 26], [125, 113, 95], [255, 190, 108], [99, 58, 28]),
+                Re4::Original => ([28, 29, 21], [146, 123, 90], [195, 234, 132], [55, 78, 37]),
+            };
+            let edge = egui::Stroke::new(1.0, color(trim));
+            let glow = egui::Stroke::new(1.0, color(accent));
+            if self.background.is_none() {
+                *v = egui::Visuals::dark();
+                v.panel_fill = color(base).gamma_multiply(0.65);
+                v.window_fill = color(base);
+                v.faint_bg_color = color(base).gamma_multiply(0.55);
+                v.extreme_bg_color = mix(color(base), Color32::BLACK, 0.5);
+                v.window_stroke = edge;
+                v.widgets.noninteractive.bg_stroke = edge;
+                v.widgets.noninteractive.fg_stroke.color = color([226, 216, 195]);
+                let w = &mut v.widgets;
+                for widget in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                    widget.fg_stroke.color = color([248, 237, 213]);
+                    widget.corner_radius = egui::CornerRadius::same(2);
+                    widget.bg_stroke = glow;
+                    widget.bg_fill = color(selected);
+                    widget.weak_bg_fill = color(selected);
+                }
+                w.inactive.bg_stroke = edge;
+                w.inactive.bg_fill = mix(color(base), color(trim), 0.2);
+                w.inactive.weak_bg_fill = w.inactive.bg_fill;
+            }
+            v.selection.bg_fill = color(selected);
+            v.selection.stroke = glow;
+            v.hyperlink_color = color(accent);
+        }
+
         if let Some(highlight) = self.highlight.map(color) {
             style.visuals.selection.bg_fill = highlight;
             style.visuals.selection.stroke.color = readable_on(highlight);
@@ -189,6 +231,8 @@ impl Appearance {
     pub fn view_background(&self) -> [f32; 3] {
         match self.background {
             Some(rgb) => rgb.map(|c| f32::from(c) / 255.0 * 0.85),
+            None if self.re4 == Some(Re4::Remake) => [0.055, 0.075, 0.102],
+            None if self.re4 == Some(Re4::Original) => [0.11, 0.115, 0.082],
             None if self.modern => [0.059, 0.071, 0.094],
             None => [0.105, 0.115, 0.13],
         }
@@ -198,6 +242,20 @@ impl Appearance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_settings_round_trip() {
+        for modern in [true, false] {
+            let old: Appearance = serde_json::from_value(serde_json::json!({"modern": modern})).unwrap();
+            assert!(old.modern == modern && old.re4.is_none());
+        }
+        for game in [Re4::Remake, Re4::Original] {
+            let look = Appearance { modern: false, re4: Some(game), ..Default::default() };
+            let saved = serde_json::to_string(&look).unwrap();
+            assert!(serde_json::from_str::<Appearance>(&saved).unwrap() == look);
+            assert!(look.style(Theme::Light).visuals.dark_mode);
+        }
+    }
 
     #[test]
     fn unreadable_text_colors_are_ignored() {

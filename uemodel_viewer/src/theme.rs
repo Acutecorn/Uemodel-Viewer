@@ -1,8 +1,55 @@
 //! Pieces of the modern design: cards, title tags, the side bar's icons.
-//! Everything is flat shapes, so the design costs nothing to draw.
+//! The RE4 themes use the top navigation layout.
 
-use crate::appearance::TEAL;
+use crate::appearance::{Re4, TEAL};
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, Vec2};
+
+pub fn backdrop(ctx: &egui::Context, game: Re4, village: &mut Option<egui::TextureHandle>) {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let rect = ctx.screen_rect();
+    if game == Re4::Remake {
+        let texture = village.get_or_insert_with(|| {
+            let image = image::load_from_memory(include_bytes!("village.jpg")).expect("embedded village").into_rgba8();
+            let size = [image.width() as usize, image.height() as usize];
+            ctx.load_texture("village", egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), egui::TextureOptions::LINEAR)
+        });
+        let size = texture.size_vec2();
+        let scale = (rect.width() / size.x).max(rect.height() / size.y);
+        painter.image(texture.id(), Rect::from_center_size(rect.center(), size * scale), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        return;
+    }
+
+    *village = None;
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(38, 39, 28));
+    let grid = Stroke::new(1.0, Color32::from_rgb(80, 77, 56));
+    for x in (0..rect.width() as usize).step_by(28) {
+        painter.vline(rect.left() + x as f32, rect.y_range(), grid);
+    }
+    for y in (0..rect.height() as usize).step_by(28) {
+        painter.hline(rect.x_range(), rect.top() + y as f32, grid);
+    }
+    for (inset, width, rgb) in [(2.0, 4.0, [71, 55, 43]), (5.0, 2.0, [204, 174, 128]), (7.0, 2.0, [10, 10, 8])] {
+        painter.rect_stroke(rect.shrink(inset), 5.0, Stroke::new(width, Color32::from_rgb(rgb[0], rgb[1], rgb[2])), egui::StrokeKind::Inside);
+    }
+}
+
+pub fn lod_gauge(ui: &Ui, rect: Rect, lod: usize, count: usize) {
+    if rect.width() < 160.0 || rect.height() < 140.0 {
+        return;
+    }
+    let p = ui.painter();
+    let center = rect.right_bottom() - Vec2::new(48.0, 60.0);
+    let brass = Color32::from_rgb(181, 151, 108);
+    p.circle(center, 38.0, Color32::from_black_alpha(215), Stroke::new(2.0, brass));
+    p.circle_stroke(center, 25.0, Stroke::new(1.0, brass));
+    for i in 0..24 {
+        let dir = Vec2::angled((i as f32 - 6.0) * std::f32::consts::TAU / 24.0);
+        let lit = i * count.max(1) < 24 * count.saturating_sub(lod);
+        let color = if lit { Color32::from_rgb(124, 199, 61) } else { Color32::from_gray(57) };
+        p.line_segment([center + dir * 27.0, center + dir * 35.0], Stroke::new(6.0, color));
+    }
+    p.text(center, egui::Align2::CENTER_CENTER, format!("LOD {lod}"), egui::FontId::proportional(13.0), Color32::from_rgb(248, 230, 196));
+}
 
 fn flag() -> egui::Id {
     egui::Id::new("modern_design")
