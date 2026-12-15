@@ -57,6 +57,10 @@ enum Format {
 impl Format {
     const ALL: [Format; 4] = [Self::UeModel, Self::Pskx, Self::Both, Self::ReEngine];
 
+    fn options(show_re: bool) -> [Self; 3] {
+        [Self::UeModel, Self::Pskx, if show_re { Self::ReEngine } else { Self::Both }]
+    }
+
     /// The name kept in the session file.
     fn key(self) -> &'static str {
         match self {
@@ -228,17 +232,19 @@ impl Finder {
     /// Called every frame with the settings. A change rescans, since what is
     /// found depends on the RE Engine folders.
     pub fn configure_re(&mut self, re: &ReSettings) {
+        // Session restore can select a hidden option even when scan settings are unchanged.
+        if !Format::options(re.show_in_files).contains(&self.format) {
+            self.format = Format::UeModel;
+        }
         if self.re == *re {
             return;
         }
         self.re = re.clone();
         if !re.show_in_files {
             self.game_filter = None;
-            if self.format == Format::ReEngine {
-                self.format = Format::UeModel;
-            }
         }
-        if self.root.is_some() || re.show_in_files {
+        // Disabling the only scan source must also clear its results and detach its worker.
+        if self.root.is_some() || re.show_in_files || self.receiver.is_some() || !self.results.is_empty() {
             self.pending_scan = true;
         }
     }
@@ -405,7 +411,10 @@ impl Finder {
                 let item = &self.results[i];
                 let listed = match &item.game {
                     Some(game) => {
-                        self.game_filter.as_ref().is_none_or(|wanted| wanted == game) && (!self.characters_only || item.character)
+                    self.format == Format::ReEngine
+                        && self.re.show_in_files
+                        && self.game_filter.as_ref().is_none_or(|wanted| wanted == game)
+                        && (!self.characters_only || item.character)
                     }
                     None => self.format.matches(&item.path),
                 };
@@ -636,11 +645,11 @@ impl Finder {
                 ui.separator();
                 ui.label("Format:");
                 egui::ComboBox::from_id_salt("format").selected_text(self.format.label()).show_ui(ui, |ui| {
-                    for format in Format::ALL.into_iter().filter(|f| *f != Format::ReEngine || self.re.show_in_files) {
+                    for format in Format::options(self.re.show_in_files) {
                         ui.selectable_value(&mut self.format, format, format.label());
                     }
                 });
-                if self.re.show_in_files {
+                if self.format == Format::ReEngine {
                     ui.label("RE Engine:");
                     let selected = self.game_filter.clone().unwrap_or_else(|| "All games".to_owned());
                     egui::ComboBox::from_id_salt("re_game").selected_text(selected).show_ui(ui, |ui| {
@@ -1016,6 +1025,27 @@ mod tests {
     }
 
     #[test]
+    fn format_menu_tracks_settings_and_validates_restored_sessions() {
+        assert_eq!(Format::options(false).map(Format::label), [".uemodel", ".pskx / .psk", "Both"]);
+        assert_eq!(Format::options(true).map(Format::label), [".uemodel", ".pskx / .psk", "RE Engine only"]);
+        let mut finder = Finder::default();
+        let mut settings = ReSettings::default();
+        finder.remember("reengine", &[]);
+        finder.configure_re(&settings);
+        assert!(finder.format == Format::UeModel);
+        finder.remember("both", &[]);
+        settings.show_in_files = true;
+        finder.configure_re(&settings);
+        assert!(finder.format == Format::UeModel);
+        finder.format = Format::Pskx;
+        for enabled in [false, true] {
+            settings.show_in_files = enabled;
+            finder.configure_re(&settings);
+            assert!(finder.format == Format::Pskx);
+        }
+    }
+
+    #[test]
     fn re_meshes_come_from_their_own_folders_and_are_named_by_game() {
         let base = std::env::temp_dir().join(format!("uemodel_finder_re_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -1047,17 +1077,19 @@ mod tests {
         assert!(finder.pending_scan);
         scan_and_wait(&mut finder, &root);
         let names = |f: &Finder| -> Vec<String> { f.visible().into_iter().map(|i| f.results[i].name.clone()).collect() };
+        assert_eq!(names(&finder), ["a.uemodel"]);
+        finder.format = Format::Pskx;
+        assert!(finder.visible().is_empty());
+        finder.format = Format::ReEngine;
         // Characters only: the weapon is left out, and the fake file is never listed.
-        assert_eq!(names(&finder), ["a.uemodel", "cha000_00.mesh.RE4", "em0000.mesh.5", "pl2000.mesh.RE3"]);
+        assert_eq!(names(&finder), ["cha000_00.mesh.RE4", "em0000.mesh.5", "pl2000.mesh.RE3"]);
         // The game menu is filled from what was found.
         assert_eq!(finder.found_games.iter().cloned().collect::<Vec<_>>(), ["RE3", "RE4", "Unknown"]);
 
         finder.characters_only = false;
-        assert_eq!(finder.visible().len(), 5);
+        assert_eq!(finder.visible().len(), 4);
         finder.characters_only = true;
         finder.game_filter = Some("RE3".to_owned());
-        assert_eq!(names(&finder), ["a.uemodel", "pl2000.mesh.RE3"]);
-        finder.format = Format::ReEngine;
         assert_eq!(names(&finder), ["pl2000.mesh.RE3"]);
 
         // Turning it off again drops the game filter and the RE-only format.
@@ -1068,6 +1100,7 @@ mod tests {
         // With no FModel folder at all, the RE folders still list.
         let mut only_re = Finder::default();
         only_re.configure_re(&ReSettings { show_in_files: true, folders: vec![re3] });
+        only_re.format = Format::ReEngine;
         let ctx = egui::Context::default();
         only_re.begin_scan(None);
         while only_re.receiver.is_some() {
@@ -1075,6 +1108,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(only_re.visible().len(), 2);
+        only_re.configure_re(&ReSettings::default());
+        assert!(only_re.pending_scan && only_re.visible().is_empty());
         fs::remove_dir_all(&base).unwrap();
     }
 
