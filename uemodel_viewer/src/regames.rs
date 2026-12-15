@@ -28,7 +28,9 @@ pub struct ReSettings {
 }
 
 /// The games whose mesh numbers are known from real files and the community lists.
-const KNOWN: [(&str, u32); 6] = [
+const KNOWN: [(&str, u32); 8] = [
+    ("MHRise", 2_109_148_288),
+    ("RE7", 32),
     ("RE2", 1_808_312_334),
     ("RE3", 1_902_042_334),
     ("DMC5", 1_808_282_334),
@@ -69,7 +71,7 @@ pub fn display_name(stem: &str, number: u32) -> String {
 /// Whether a mesh is a character (and not a prop, weapon, stage or item).
 pub fn is_character(path: &Path, stem: &str) -> bool {
     let path = path.to_string_lossy().replace('\\', "/").to_lowercase();
-    ["/character/ch/", "/character/player/", "/character/bow/"].iter().any(|folder| path.contains(folder))
+    ["/character/ch/", "/character/player/", "/character/bow/", "/player/mod/f/", "/player/mod/m/"].iter().any(|folder| path.contains(folder))
         || character_stem(&stem.to_lowercase())
 }
 
@@ -104,6 +106,7 @@ mod tests {
     #[test]
     fn characters_follow_the_community_lists() {
         let yes = [
+            "natives/stm/player/mod/f/pl377/f_leg377.mesh.2109148288",
             "natives/STM/_Chainsaw/Character/ch/cha0/cha000/00/cha000_00.mesh.221108797",
             "natives/stm/character/ch/ch01/0000/0001/ch01_0000_0001.mesh.2101050001",
             "natives/x64/sectionroot/character/player/pl1000/pl1004/pl1004.mesh.1808312334",
@@ -129,6 +132,7 @@ mod tests {
     #[test]
     fn games_are_read_from_the_number() {
         assert_eq!(game_label(2_101_050_001), "RE8");
+        assert_eq!(game_label(2_109_148_288), "MHRise");
         assert_eq!(game_label(5), "Unknown");
         assert_eq!(display_name("body", 2_101_050_001), "body.mesh.RE8");
         assert_eq!(display_name("body", 5), "body.mesh.5");

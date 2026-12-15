@@ -38,6 +38,8 @@ fn wide(d: &[u8], mut p: usize) -> Result<String> {
 }
 
 pub struct MdfMaterial {
+    /// Original RE7 variants share two square tiles in a horizontal atlas.
+    atlas_back: Option<bool>,
     pub name: String,
     /// (texture type such as `BaseMetalMap`, path such as `escape/x_albm.tex`)
     pub textures: Vec<(String, String)>,
@@ -50,6 +52,7 @@ pub struct MdfMaterial {
 pub fn parse_mdf(d: &[u8], version: u32) -> Result<Vec<MdfMaterial>> {
     ensure!(d.starts_with(b"MDF\0"), "not an MDF file");
     let (record, tex_stride, tex_at) = match version {
+        6 => (72, 0x18, 48), // Original RE7
         0..=11 => (64, 0x18, 40),
         12..=18 => (64, 0x20, 40),
         19..=30 => (80, 0x20, 48),
@@ -61,7 +64,7 @@ pub fn parse_mdf(d: &[u8], version: u32) -> Result<Vec<MdfMaterial>> {
     for i in 0..count {
         let r = 16 + i * record;
         let name = wide(d, u64_at(d, r)?)?;
-        let tex_count = u32_at(d, r + 20)?;
+        let tex_count = u32_at(d, r + if version == 6 { 28 } else { 20 })?;
         let tex_header = u64_at(d, r + tex_at)?;
         ensure!(tex_count < 512, "implausible texture count");
         let mut textures = Vec::new();
@@ -69,7 +72,21 @@ pub fn parse_mdf(d: &[u8], version: u32) -> Result<Vec<MdfMaterial>> {
             let t = tex_header + j * tex_stride;
             textures.push((wide(d, u64_at(d, t)?)?, wide(d, u64_at(d, t + 16)?)?.replace('@', "")));
         }
-        out.push(MdfMaterial { name, textures });
+        let mut atlas_back = None;
+        if version == 6 && textures.iter().any(|(_, path)| path.to_ascii_lowercase().contains("_atlas_")) {
+            let props = u64_at(d, r + 40)?;
+            let values = u64_at(d, r + 56)?;
+            let mut back = false;
+            for j in 0..u32_at(d, r + 24)?.min(512) {
+                let prop = props + 24 * j;
+                if wide(d, u64_at(d, prop)?)? == "use_back_uv" {
+                    back = f32::from_bits(u32_at(d, values + u32_at(d, prop + 20)?)? as u32) >= 0.5;
+                    break;
+                }
+            }
+            atlas_back = Some(back);
+        }
+        out.push(MdfMaterial { name, textures, atlas_back });
     }
     Ok(out)
 }
@@ -300,6 +317,23 @@ fn decode(mesh: &Path, rel: &str, log: &dyn Fn(String)) -> Option<Tex> {
     }
 }
 
+// Select the same tile for color and normal data before making the packed map.
+// Keep the cached source intact because other slots may use the opposite tile.
+fn material_pixels(t: &Tex, path: &str, atlas_back: Option<bool>) -> Tex {
+    if let Some(back) = atlas_back {
+        if t.width == 2 * t.height && path.contains("_atlas_") {
+            let bytes = t.height * 4;
+            let start = if back { bytes } else { 0 };
+            let mut rgba = Vec::with_capacity(bytes * t.height);
+            for row in t.rgba.chunks_exact(2 * bytes) {
+                rgba.extend_from_slice(&row[start..start + bytes]);
+            }
+            return Tex { width: t.height, height: t.height, rgba };
+        }
+    }
+    Tex { width: t.width, height: t.height, rgba: t.rgba.clone() }
+}
+
 /// Nearest-neighbour resample of an RGBA image.
 fn resize(t: &Tex, w: usize, h: usize) -> Vec<u8> {
     if t.width == w && t.height == h {
@@ -315,10 +349,23 @@ fn resize(t: &Tex, w: usize, h: usize) -> Vec<u8> {
     out
 }
 
-/// The materials of the mesh slots (name, path), with their textures
-/// decoded to RGBA: colour from the `ALBM` map, a normal map from
-/// `NRMR`, and an ORM map built from the occlusion of `ATOS`, the roughness in
-/// the alpha of `NRMR` and the metal in the alpha of `ALBM`.
+// RE Mesh Editor's bent normal layout (blender_nodes_re_mdf.py,
+// getBentNormalNodeGroup). Store DirectX Y for the viewer and Blender bridge.
+fn nrrc_normal(pixel: &[u8]) -> [u8; 4] {
+    let expand = |v: u8| {
+        let v = v as f32 / 127.5 - 1.0;
+        v * v.abs()
+    };
+    let (g, a) = (expand(pixel[1]), expand(pixel[3]));
+    let x = (g - a) * std::f32::consts::FRAC_1_SQRT_2;
+    let y = -(g + a) * std::f32::consts::FRAC_1_SQRT_2;
+    let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+    let encode = |v: f32| ((v + 1.0) * 127.5).round() as u8;
+    [encode(x), encode(y), encode(z), 255]
+}
+
+/// Decode material maps for the viewer and Blender. NRRC stores roughness
+/// and cavity alongside a bent normal, unlike the older NRMR layout.
 pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn Fn(String)) -> HashMap<String, Material> {
     let mut out = HashMap::new();
     let (mdf_path, mdf) = if let Some((path, version)) = find_mdf(mesh) {
@@ -356,13 +403,15 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
                 }
             }
             if !textures.is_empty() {
-                inferred.push(MdfMaterial { name: name.to_owned(), textures });
+                inferred.push(MdfMaterial { name: name.to_owned(), textures, atlas_back: None });
             }
         }
         log(format!("No .mdf2 file. Matched {} materials by texture filename.", inferred.len()));
         (dir.to_owned(), inferred)
     };
     let mut cached: HashMap<String, Option<std::rc::Rc<Tex>>> = HashMap::new();
+    let mut shared = HashMap::<_, Material>::new();
+    let mut missing_cloth = Vec::new();
     for (index, &(name, _)) in wanted.iter().enumerate() {
         // By name; when the counts agree, by position.
         let m = mdf.iter().find(|m| m.name.eq_ignore_ascii_case(name)).or_else(|| (mdf.len() == wanted.len()).then(|| &mdf[index]));
@@ -380,21 +429,34 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
         if albedo.is_none() && normal.is_none() {
             continue;
         }
-        let mut get = |rel: &Option<String>| -> Option<std::rc::Rc<Tex>> {
+        let nrrc = normal.as_ref().is_some_and(|path| named(path, "_nrrc")
+            || m.textures.iter().any(|(kind, p)| kind == "NormalRoughnessCavityMap" && p == path));
+        let dielectric = albedo.as_ref().is_some_and(|path| named(path, "_albd")
+            || m.textures.iter().any(|(kind, p)| kind == "BaseDielectricMap" && p == path));
+        // SF6 clothing slots often reference the same 4K maps. Convert each set once.
+        let key = (albedo.clone(), normal.clone(), atos.clone(), m.atlas_back, nrrc, dielectric);
+        if nrrc && dielectric && name.to_ascii_lowercase().starts_with("esf_cloth") {
+            missing_cloth.push(name.to_lowercase());
+        }
+        if let Some(material) = shared.get(&key) {
+            out.insert(name.to_lowercase(), material.clone());
+            continue;
+        }
+        let mut get = |rel: &Option<String>| -> Option<Tex> {
             let rel = rel.as_ref()?;
             let key = rel.to_lowercase();
             if !cached.contains_key(&key) {
                 cached.insert(key.clone(), decode(mesh, rel, log).map(std::rc::Rc::new));
             }
-            cached.get(&key).cloned().flatten()
+            cached.get(&key)?.as_ref().map(|t| material_pixels(t, &key, m.atlas_back))
         };
         let leaf = |rel: &Option<String>| rel.as_ref().map(|r| r.rsplit('/').next().unwrap_or(r).trim_end_matches(".tex").to_owned());
         let mut refs = Vec::new();
         let safe = |s: &str| s.replace(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'), "_");
         let path_of = |tag: &str, base: &str| cache.join(format!("{}_{}.png", safe(base), tag));
-        let albm = get(&albedo).map(|t| (t.width, t.height, t.rgba.clone()));
-        let nrmr = get(&normal).map(|t| (t.width, t.height, t.rgba.clone()));
-        let ao = get(&atos).map(|t| Tex { width: t.width, height: t.height, rgba: t.rgba.clone() });
+        let albm = get(&albedo).map(|t| (t.width, t.height, t.rgba));
+        let nrmr = get(&normal).map(|t| (t.width, t.height, t.rgba));
+        let ao = if nrrc { None } else { get(&atos) };
         if let (Some((w, h, px)), Some(l)) = (&albm, leaf(&albedo)) {
             let mut p = path_of("color", &l);
             let opaque: Vec<u8> = px.chunks(4).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
@@ -403,10 +465,12 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
         }
         if let (Some((w, h, px)), Some(l)) = (&nrmr, leaf(&normal)) {
             let mut p = path_of("normal", &l);
-            // Red and green carry the normal; the engine's blue is not one.
             let n: Vec<u8> = px
                 .chunks(4)
                 .flat_map(|c| {
+                    if nrrc {
+                        return nrrc_normal(c);
+                    }
                     let (x, y) = (c[0] as f32 / 127.5 - 1.0, c[1] as f32 / 127.5 - 1.0);
                     let z = (1.0 - x * x - y * y).max(0.0).sqrt();
                     [c[0], c[1], ((z * 0.5 + 0.5) * 255.0).round() as u8, 255]
@@ -418,17 +482,43 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
             let (ow, oh) = (*w, *h);
             let occ = ao.as_ref().map(|t| resize(t, ow, oh));
             let met = albm.as_ref().map(|(aw, ah, a)| resize(&Tex { width: *aw, height: *ah, rgba: a.clone() }, ow, oh));
-            let orm: Vec<u8> = (0..ow * oh)
-                .flat_map(|i| [occ.as_ref().map_or(255, |o| o[i * 4 + 2]), px[i * 4 + 3], met.as_ref().map_or(0, |m| m[i * 4 + 3])])
-                .collect::<Vec<u8>>()
-                .chunks(3)
-                .flat_map(|c| [c[0], c[1], c[2], 255])
-                .collect();
+            let orm: Vec<u8> = px.chunks_exact(4).enumerate().flat_map(|(i, pixel)| {
+                // Use cavity for local occlusion. SF6 ATOS can be an empty mask.
+                let (occlusion, roughness) = if nrrc {
+                    (pixel[2], pixel[0])
+                } else {
+                    (occ.as_ref().map_or(255, |o| o[i * 4 + 2]), pixel[3])
+                };
+                let metallic = met.as_ref().map_or(0, |m| {
+                    let alpha = m[i * 4 + 3];
+                    if dielectric { 255 - alpha } else { alpha }
+                });
+                [occlusion, roughness, metallic, 255]
+            }).collect();
             let mut p = path_of("orm", &l);
             let pixels = crate::cache::register(&mut p, ow, oh, orm);
             refs.push(TextureRef { pixels: Some(pixels), parameter: "ORM".into(), name: format!("{l}_orm"), game_path: String::new(), path: Some(p) });
         }
-        out.insert(name.to_lowercase(), Material { json: mdf_path.clone(), textures: refs });
+        let material = Material { json: mdf_path.clone(), textures: refs };
+        shared.insert(key, material.clone());
+        out.insert(name.to_lowercase(), material);
+    }
+    // SF6 mods can reference an absent costume variant for a few slots.
+    // Only reuse a complete, unique set already loaded for this cloth group.
+    for name in missing_cloth {
+        if !out[&name].textures.is_empty() {
+            continue;
+        }
+        let Some((group, _)) = name.rsplit_once('_') else { continue };
+        let mut candidates = out.iter().filter(|(other, mat)| {
+            other.rsplit_once('_').is_some_and(|(prefix, _)| prefix == group)
+                && mat.textures.len() == 3 && mat.textures[1].name.to_ascii_lowercase().ends_with("_nrrc")
+        });
+        let Some((_, first)) = candidates.next() else { continue };
+        if candidates.all(|(_, mat)| mat.textures.iter().zip(&first.textures).all(|(a, b)| a.path == b.path)) {
+            log(format!("{name}: missing costume textures, using {} from the same cloth group", first.textures[1].name));
+            out.insert(name, first.clone());
+        }
     }
     out
 }
@@ -472,6 +562,37 @@ mod tests {
         assert_eq!(m[0].name, "Body_Mat");
         assert_eq!(m[0].textures, vec![("BaseMetalMap".to_string(), "a/b/body_albm.tex".to_string())]);
         assert!(parse_mdf(b"nope", 13).is_err());
+    }
+
+    #[test]
+    fn nrrc_normals_are_independent_of_roughness_and_cavity() {
+        let flat = nrrc_normal(&[0, 128, 255, 128]);
+        assert_eq!(flat, nrrc_normal(&[255, 128, 0, 128]));
+        assert_eq!(flat[2], 255);
+        let slope = nrrc_normal(&[0, 255, 0, 128]);
+        assert_eq!(slope, [218, 37, 128, 255]);
+    }
+
+    #[test]
+    fn re7_atlas_tiles_keep_their_rows_and_leave_other_maps_alone() {
+        let t = Tex { width: 4, height: 2, rgba: (0..32).collect() };
+        let path = "face_atlas_albm.tex";
+        assert_eq!(material_pixels(&t, path, Some(false)).rgba, (0..8).chain(16..24).collect::<Vec<_>>());
+        assert_eq!(material_pixels(&t, path, Some(true)).rgba, (8..16).chain(24..32).collect::<Vec<_>>());
+        assert_eq!(material_pixels(&t, path, None).rgba, t.rgba);
+        assert_eq!(material_pixels(&t, "body_atos.tex", Some(true)).rgba, t.rgba);
+    }
+
+    #[test]
+    fn reads_re7_material_files() {
+        // The 72-byte material and 24-byte texture record end at the
+        // same address as the 64 + 32 byte pair in the RE3 fixture.
+        let mut d = mdf();
+        d.copy_within(36..104, 44);
+        d[36..44].fill(0);
+        d[64..72].copy_from_slice(&88u64.to_le_bytes());
+        let m = parse_mdf(&d, 6).unwrap();
+        assert_eq!(m[0].textures, parse_mdf(&mdf(), 13).unwrap()[0].textures);
     }
 
     /// A 4x4 BC1 TEX in the Resident Evil 3 layout, solid red.

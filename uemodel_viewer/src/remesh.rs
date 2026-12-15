@@ -28,6 +28,7 @@ const VERSION_MHRISE: u32 = 2_007_158_797;
 const VERSION_RERT: u32 = 21_041_600; // RE2, RE3 and RE7 with ray tracing.
 const VERSION_RE8: u32 = 2_020_091_500; // Also ReVerse.
 const VERSION_MHRSUNBREAK: u32 = 21_061_800;
+const VERSION_MHRISE_PC: u32 = 21_091_000; // .mesh.2109148288
 const VERSION_EXOPRIMAL: u32 = 220_705_151; // Early Street Fighter 6 files too.
 const VERSION_RE4: u32 = 220_822_879;
 const VERSION_SF6: u32 = 230_403_828;
@@ -112,6 +113,7 @@ fn packed_bones(bytes: &[u8; 8]) -> [u16; 6] {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
+    Re7,
     Re2,
     /// The RE8 layout, also used by Monster Hunter Rise, ReVerse and the ray
     /// tracing versions of RE2, RE3 and RE7.
@@ -138,13 +140,14 @@ impl Header {
         let u64_at = |p: u64| Cur::at(d, p)?.u64();
         // Byte positions of: LODs, bones, node table, buffers.
         let (count_at, at) = match format {
+            Format::Re7 => (14, [16, 40, 80, 64]),
             Format::Re2 | Format::Re8 => (18, [24, 48, 96, 80]),
             Format::Re4 | Format::DrDr => (20, [32, 104, 112, 72]),
             Format::Re9 => (20, [48, 120, 128, 88]),
         };
         let mut c = Cur::at(d, count_at)?;
         // RE9 uses the upper half of this field for something else.
-        let node_count = if format == Format::Re9 { c.u16()? as usize } else { c.u32()? as usize };
+        let node_count = if matches!(format, Format::Re7 | Format::Re9) { c.u16()? as usize } else { c.u32()? as usize };
         Ok(Self { node_count, lods: u64_at(at[0])?, bones: u64_at(at[1])?, nodes: u64_at(at[2])?, names: u64_at(names_at)?, buffers: u64_at(at[3])? })
     }
 }
@@ -170,9 +173,10 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     // The layout, where the header keeps the name table, the extra field of
     // the buffer header and whether the weights pack their bone numbers.
     let (format, names_at, buffer_extra, packed_weights) = match c.u32()? {
-        VERSION_RE7 | VERSION_RE2 => (Format::Re2, 120, 0, false),
+        VERSION_RE7 => (Format::Re7, 104, 0, false),
+        VERSION_RE2 => (Format::Re2, 120, 0, false),
         VERSION_MHRISE | VERSION_RE8 => (Format::Re8, 120, 0, false),
-        VERSION_RERT | VERSION_MHRSUNBREAK => (Format::Re8, 120, 8, false),
+        VERSION_RERT | VERSION_MHRSUNBREAK | VERSION_MHRISE_PC => (Format::Re8, 120, 8, false),
         VERSION_RE4 | VERSION_EXOPRIMAL => (Format::Re4, 144, 0, false),
         VERSION_SF6 => (Format::Re4, 144, 0, true),
         VERSION_AJ_AAT | VERSION_DD2 => (Format::Re4, 136, 0, false),
@@ -187,33 +191,53 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
 
     // Vertex and index buffers.
     let mut c = Cur::at(d, buffers_offset)?;
-    let element_offset = c.u64()?;
-    let vertex_start = c.u64()? as usize;
-    // RE2 and RE8 keep the index offset as an absolute position.
-    let (face_start, vertex_size) = if format == Format::Re2 || format == Format::Re8 {
-        let face_start = c.u64()? as usize;
-        c.skip(buffer_extra)?;
-        let vertex_size = c.u32()? as usize;
-        let _face_size = c.u32()?;
-        (face_start, vertex_size)
+    let (vertex_start, vertex_size, face_start, elements) = if format == Format::Re7 {
+        // Original RE7 stores interleaved records immediately before the indices.
+        let size = c.u64()? as usize;
+        c.skip(32)?;
+        let faces = c.u64()? as usize;
+        let start = faces.checked_sub(size).ok_or_else(|| anyhow!("invalid RE7 vertex buffer size"))?;
+        let stride = if bones_offset == 0 { 24 } else { 40 };
+        ensure!(size % stride == 0, "unsupported RE7 vertex layout");
+        let mut elements = vec![
+            Element { kind: 0, stride, offset: 0 },
+            Element { kind: 1, stride, offset: 12 },
+            Element { kind: 2, stride, offset: 20 },
+        ];
+        if bones_offset != 0 {
+            elements.push(Element { kind: 4, stride, offset: 24 });
+        }
+        (start, size, faces, elements)
     } else {
-        // Later files store one size for both buffers, then where the
-        // indices begin inside it.
-        c.u64()?;
-        let total_size = c.u32()? as usize;
-        let vertex_size = c.u32()? as usize;
-        ensure!(vertex_size <= total_size, "mesh buffers look corrupt");
-        (vertex_start.saturating_add(vertex_size), vertex_size)
+        let element_offset = c.u64()?;
+        let vertex_start = c.u64()? as usize;
+        // RE2 and RE8 keep the index offset as an absolute position.
+        let (face_start, vertex_size) = if format == Format::Re2 || format == Format::Re8 {
+            let face_start = c.u64()? as usize;
+            c.skip(buffer_extra)?;
+            let vertex_size = c.u32()? as usize;
+            let _face_size = c.u32()?;
+            (face_start, vertex_size)
+        } else {
+            // Later files store one size for both buffers, then where the
+            // indices begin inside it.
+            c.u64()?;
+            let total_size = c.u32()? as usize;
+            let vertex_size = c.u32()? as usize;
+            ensure!(vertex_size <= total_size, "mesh buffers look corrupt");
+            (vertex_start.saturating_add(vertex_size), vertex_size)
+        };
+        let _count_a = c.u16()?;
+        let element_count = c.u16()? as usize;
+        let mut c = Cur::at(d, element_offset)?;
+        let mut elements = Vec::new();
+        for _ in 0..element_count {
+            elements.push(Element { kind: c.u16()?, stride: c.u16()? as usize, offset: c.u32()? as usize });
+        }
+        (vertex_start, vertex_size, face_start, elements)
     };
-    let _count_a = c.u16()?;
-    let element_count = c.u16()? as usize;
     ensure!(vertex_start.checked_add(vertex_size).is_some_and(|e| e <= d.len()), "vertex buffer is outside the file");
     let vertices = &d[vertex_start..vertex_start + vertex_size];
-    let mut c = Cur::at(d, element_offset)?;
-    let mut elements = Vec::new();
-    for _ in 0..element_count {
-        elements.push(Element { kind: c.u16()?, stride: c.u16()? as usize, offset: c.u32()? as usize });
-    }
     let element = |kind: u16| elements.iter().find(|e| e.kind == kind);
     let position = element(0).ok_or_else(|| anyhow!("the mesh has no positions"))?;
     ensure!(position.stride >= 12, "unexpected position format");
@@ -232,14 +256,15 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     ensure!(lod_groups >= 1, "the mesh has no LODs");
     let mut c = Cur::at(d, lod_offset + 64)?;
     let mut first_group = c.u64()?;
-    if format == Format::Re2 {
+    if matches!(format, Format::Re7 | Format::Re2) {
         // One more step: the field points at the list of groups.
         first_group = Cur::at(d, first_group)?.u64()?;
     }
 
     let mut c = Cur::at(d, first_group)?;
     let mesh_count = c.u8()? as usize;
-    c.skip(3)?;
+    c.skip(2)?;
+    let group_bones = c.u8()?;
     c.f32()?;
     let mut c = Cur::at(d, c.u64()?)?;
     let mesh_offsets: Vec<u64> = (0..mesh_count).map(|_| c.u64()).collect::<Result<_>>()?;
@@ -275,7 +300,7 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
             let first_index = c.u32()? as usize;
             let first_vertex = c.u32()? as usize;
             c.skip(match format {
-                Format::Re2 => 0,
+                Format::Re7 | Format::Re2 => 0,
                 Format::Re4 | Format::Re8 => 8,
                 Format::Re9 | Format::DrDr => 12,
             })?;
@@ -300,7 +325,13 @@ pub fn parse(d: &[u8], name: &str) -> Result<Model> {
     // Skin weights name bones through a per-mesh table of bone numbers.
     let weights_el = element(4);
     let mut bone_map: Vec<u16> = Vec::new();
-    if bones_offset != 0 && weights_el.is_some() {
+    if format == Format::Re7 && bones_offset != 0 {
+        // RE7 places the palette after the LOD group header.
+        let mut c = Cur::at(d, first_group + 16)?;
+        for _ in 0..group_bones {
+            bone_map.push(c.u16()?);
+        }
+    } else if bones_offset != 0 && weights_el.is_some() {
         let mut c = Cur::at(d, bones_offset)?;
         let _count = c.u32()?;
         let map_count = c.u32()? as usize;
@@ -510,7 +541,8 @@ mod tests {
         put(&mut d, 0, MAGIC);
         put(&mut d, 4, &version.to_le_bytes());
         let (count_at, at, names_at) = match version {
-            VERSION_RE7 | VERSION_RE2 | VERSION_MHRISE | VERSION_RERT | VERSION_RE8 | VERSION_MHRSUNBREAK => (18, [24, 48, 96, 80], 120),
+            VERSION_RE7 => (14, [16, 40, 80, 64], 104),
+            VERSION_RE2 | VERSION_MHRISE | VERSION_RERT | VERSION_RE8 | VERSION_MHRSUNBREAK | VERSION_MHRISE_PC => (18, [24, 48, 96, 80], 120),
             VERSION_RE4 | VERSION_EXOPRIMAL | VERSION_SF6 => (20, [32, 104, 112, 72], 144),
             VERSION_AJ_AAT | VERSION_DD2 | VERSION_DRDR => (20, [32, 104, 112, 72], 136),
             _ => (20, [48, 120, 128, 88], 152),
@@ -532,15 +564,21 @@ mod tests {
             put(&mut d, lods + 64, &(group as u64).to_le_bytes());
         }
         put(&mut d, group, &[1]);
-        put(&mut d, group + 8, &0x160u64.to_le_bytes());
-        put(&mut d, 0x160, &0x170u64.to_le_bytes());
+        let mesh_list = if version == VERSION_RE7 {
+            put(&mut d, group + 3, &[1]);
+            0x168u64
+        } else {
+            0x160
+        };
+        put(&mut d, group + 8, &mesh_list.to_le_bytes());
+        put(&mut d, mesh_list as usize, &0x170u64.to_le_bytes());
         put(&mut d, 0x170, &[0, 2]);
         put(&mut d, 0x178, &6u32.to_le_bytes());
         // Records: an extra number before the index count in the newest
         // layout, and one more field at the end in all but the oldest.
         let (record, fields) = match version {
             VERSION_RE7 | VERSION_RE2 => (16, 4),
-            VERSION_RE4 | VERSION_EXOPRIMAL | VERSION_SF6 | VERSION_MHRISE | VERSION_RE8 | VERSION_RERT | VERSION_MHRSUNBREAK | VERSION_AJ_AAT | VERSION_DD2 => (24, 4),
+            VERSION_RE4 | VERSION_EXOPRIMAL | VERSION_SF6 | VERSION_MHRISE | VERSION_RE8 | VERSION_RERT | VERSION_MHRSUNBREAK | VERSION_MHRISE_PC | VERSION_AJ_AAT | VERSION_DD2 => (24, 4),
             _ => (32, 8),
         };
         for k in 0..2 {
@@ -567,12 +605,23 @@ mod tests {
         put(&mut d, nodes, &[0, 0, 1, 0, 2, 0]);
         // Positions then weights for six vertices, then six indices.
         let (elements, start, size) = (0x440usize, 0x480usize, 6 * 12 + 6 * 16);
+        if version == VERSION_RE7 {
+            let size = 6 * 40;
+            put(&mut d, buffers, &(size as u64).to_le_bytes());
+            put(&mut d, buffers + 40, &((start + size) as u64).to_le_bytes());
+            for v in 0..6 {
+                put(&mut d, start + v * 40, &(v as f32).to_le_bytes());
+                put(&mut d, start + v * 40 + 32, &[200, 55]);
+                put(&mut d, start + size + v * 2, &(v as u16 % 3).to_le_bytes());
+            }
+            return d;
+        }
         // The oldest and the middle layouts store the index offset outright,
         // the ray tracing ones after one more field; the newest store the
         // size of both buffers and where the indices start inside them.
         let (absolute, extra) = match version {
             VERSION_RE7 | VERSION_RE2 | VERSION_MHRISE | VERSION_RE8 => (true, 0),
-            VERSION_RERT | VERSION_MHRSUNBREAK => (true, 8),
+            VERSION_RERT | VERSION_MHRSUNBREAK | VERSION_MHRISE_PC => (true, 8),
             _ => (false, 0),
         };
         put(&mut d, buffers, &(elements as u64).to_le_bytes());
@@ -627,6 +676,7 @@ mod tests {
             VERSION_RERT,
             VERSION_RE8,
             VERSION_MHRSUNBREAK,
+            VERSION_MHRISE_PC,
             VERSION_RE4,
             VERSION_EXOPRIMAL,
             VERSION_SF6,

@@ -89,6 +89,31 @@ impl Part {
             // Some stylized meshes use an inverted black shell for outlines.
             // With two-sided rendering it covers the textured surface underneath.
             let lod = &part.model.lods[0];
+            // RE7 can repeat the same surface for multiple shader variants.
+            // Prefer the blend material and keep alternatives available in Materials.
+            for blend in &lod.sections {
+                let Some(prefix) = blend.material.strip_suffix("_Blend") else { continue };
+                let indices = &lod.indices[blend.first_index..blend.first_index + blend.index_count];
+                let slot = &part.slots[part.slot_index(&blend.material)];
+                let Some(material) = &slot.material else { continue };
+                if !slot.visible || slot.color_map.is_none() || material.json.extension().is_none_or(|v| v != "6")
+                    || !material.textures.iter().any(|t| t.name.to_ascii_lowercase().contains("_atlas_")) {
+                    continue;
+                }
+                for alt in &lod.sections {
+                    if alt.material == blend.material || alt.index_count != blend.index_count
+                        || alt.material.rsplit_once('_').map(|(p, _)| p) != Some(prefix) {
+                        continue;
+                    }
+                    let other = &lod.indices[alt.first_index..alt.first_index + alt.index_count];
+                    if indices.iter().zip(other).all(|(&a, &b)| {
+                        lod.positions[a as usize] == lod.positions[b as usize] && lod.uvs[0][a as usize] == lod.uvs[0][b as usize]
+                    }) {
+                        let i = part.slot_index(&alt.material);
+                        part.slots[i].visible = false;
+                    }
+                }
+            }
             for slot in &mut part.slots {
                 let Some(color) = slot.color_map.as_deref().and_then(cache::image) else { continue };
                 if !color.pixels().all(|p| p.0[..3] == [0, 0, 0]) {
@@ -695,8 +720,10 @@ impl App {
             .add_filter("Models", &["uemodel", "pskx", "psk", "obj", "fbx", "ucas"])
             .add_filter("RE Engine mesh", &[
     "1902042334",
+    "32",
     "1808312334",
     "1808282334",
+    "2109148288",
     "221108797",
     "250925211"
 ])
@@ -902,10 +929,10 @@ impl App {
             slot.channels = assets::channels_for("", &name);
         }
         if slot.packed_map.is_some() {
-            ui.horizontal(|ui| {
-                channel_picker(ui, "Occlusion", &mut slot.channels.occlusion);
-                channel_picker(ui, "Roughness", &mut slot.channels.roughness);
-                channel_picker(ui, "Metallic", &mut slot.channels.metallic);
+            ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| channel_picker(ui, "Occlusion", &mut slot.channels.occlusion));
+                ui.horizontal(|ui| channel_picker(ui, "Roughness", &mut slot.channels.roughness));
+                ui.horizontal(|ui| channel_picker(ui, "Metallic", &mut slot.channels.metallic));
             });
         }
         ui.checkbox(&mut slot.alpha_cutout, "Alpha cutout").on_hover_text("Hide pixels where the color texture is transparent");
@@ -1029,6 +1056,14 @@ fn hint(ui: &egui::Ui, rect: egui::Rect, text: &str) {
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(20.0), ui.visuals().weak_text_color());
 }
 
+fn material_panel(ctx: &egui::Context, frame: egui::Frame, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::SidePanel::left("side").resizable(true).default_width(300.0).frame(frame).show(ctx, |ui| {
+        theme::tag(ui, "Model");
+        // Overflow must not force the panel wider than its resize handle.
+        egui::ScrollArea::both().min_scrolled_width(0.0).auto_shrink(false).show(ui, contents);
+    });
+}
+
 fn channel_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<u8>) {
     const NAMES: [&str; 4] = ["R", "G", "B", "A"];
     ui.label(label);
@@ -1045,19 +1080,30 @@ fn channel_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<u8>) {
 
 fn texture_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<PathBuf>, material: Option<&Material>) {
     let file_name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    ui.horizontal(|ui| {
+    let compact = ui.available_width() < 220.0;
+    if compact {
         ui.label(label);
-        egui::ComboBox::from_id_salt(label)
-            .width(190.0)
-            .selected_text(current.as_deref().map(file_name).unwrap_or_else(|| "None".into()))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(current, None, "None");
-                for t in material.into_iter().flat_map(|m| &m.textures) {
-                    if let Some(p) = &t.path {
-                        ui.selectable_value(current, Some(p.clone()), format!("{} ({})", file_name(p), t.parameter));
+    }
+    ui.horizontal(|ui| {
+        if !compact {
+            ui.label(label);
+        }
+        let browse = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - browse).max(40.0);
+        ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
+            egui::ComboBox::from_id_salt(label)
+                .width(width)
+                .truncate()
+                .selected_text(current.as_deref().map(file_name).unwrap_or_else(|| "None".into()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(current, None, "None");
+                    for t in material.into_iter().flat_map(|m| &m.textures) {
+                        if let Some(p) = &t.path {
+                            ui.selectable_value(current, Some(p.clone()), format!("{} ({})", file_name(p), t.parameter));
+                        }
                     }
-                }
-            });
+                }).response.on_hover_text(current.as_deref().map(file_name).unwrap_or_else(|| "None".into()));
+        });
         if ui.button("…").on_hover_text("Choose an image file").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("Image", &assets::IMAGE_EXTENSIONS).pick_file() {
                 *current = Some(p);
@@ -1291,10 +1337,7 @@ impl eframe::App for App {
             Tab::Viewer => {
                 let card = |ctx: &egui::Context| theme::frame(ctx, egui::Frame::side_top_panel(&ctx.style()));
                 egui::TopBottomPanel::top("viewer_toolbar").frame(card(ctx)).show(ctx, |ui| self.toolbar(ui));
-                egui::SidePanel::left("side").resizable(true).default_width(300.0).frame(card(ctx)).show(ctx, |ui| {
-                    theme::tag(ui, "Model");
-                    egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui));
-                });
+                material_panel(ctx, card(ctx), |ui| self.side_panel(ui));
                 let frame = if modern { egui::Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(egui::Margin::same(4)) } else { egui::Frame::NONE };
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| self.view(ui));
             }
@@ -1391,5 +1434,97 @@ fn preview_outline_sample_if_provided() {
             assert!(pixels.width() > 0);
         }
         println!("{name} visible={} color={:?}", slot.visible, slot.color_map);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_re7_sample_if_provided() {
+    let Ok(path) = std::env::var("RE7_PREVIEW_SAMPLE") else { return };
+    let part = Part::load(Path::new(&path)).unwrap();
+    let lod = &part.model.lods[0];
+    let section = lod.sections.iter().filter(|s| part.slots[part.slot_index(&s.material)].visible)
+        .max_by_key(|s| s.index_count).unwrap();
+    if part.model.name == "em2050" {
+        assert_eq!(section.material, "em2050_Skin_Blend");
+        for variant in ["em2050_Skin_Evil", "em2050_Skin_Mia"] {
+            assert!(!part.slots[part.slot_index(variant)].visible);
+        }
+        assert_ne!(part.slots[part.slot_index("em2050_Skin_Evil")].color_map,
+            part.slots[part.slot_index("em2050_Skin_Mia")].color_map);
+    }
+    let slot = &part.slots[part.slot_index(&section.material)];
+    assert!(slot.visible);
+    for map in [&slot.color_map, &slot.normal_map, &slot.packed_map] {
+        let image = map.as_deref().and_then(cache::image).unwrap();
+        println!("{} {:?} {:?}", section.material, map, image.dimensions());
+        assert!(image.width() > 0);
+        if slot.name == "em2000_Body" || slot.name == "em2050_Skin_Blend" {
+            assert_eq!(image.dimensions(), (2048, 2048));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_sf6_sample_if_provided() {
+    let Ok(path) = std::env::var("SF6_PREVIEW_SAMPLE") else { return };
+    let part = Part::load(Path::new(&path)).unwrap();
+    assert!(!part.slots.is_empty());
+    for slot in &part.slots {
+        let orm = slot.packed_map.as_deref().and_then(cache::image).expect(&slot.name);
+        let normal = slot.normal_map.as_deref().and_then(cache::image).expect(&slot.name);
+        assert_eq!(normal.dimensions(), orm.dimensions());
+        let samples = orm.pixels().step_by(101);
+        let mut total = [0u64; 3];
+        let mut count = 0;
+        for pixel in samples {
+            for c in 0..3 { total[c] += pixel[c] as u64; }
+            count += 1;
+        }
+        let mean = total.map(|v| v / count);
+        println!("ORM {} {mean:?}", slot.name);
+        if slot.name == "esf_Body00" {
+            assert!(mean[0] > 240 && mean[2] < 10);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn material_panel_tracks_the_divider_after_release() {
+    for modern in [false, true] {
+        let ctx = egui::Context::default();
+        theme::set(&ctx, modern);
+        let mut texture = Some(PathBuf::from("very_long_material_name_".repeat(12) + ".png"));
+        let mut frame = |x: f32, press: Option<bool>| {
+            let pos = egui::pos2(x, 250.0);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = press {
+                events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                });
+            }
+            let mut width = 0.0;
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                let card = theme::frame(ctx, egui::Frame::side_top_panel(&ctx.style()));
+                material_panel(ctx, card, |ui| {
+                    texture_picker(ui, "ORM / P", &mut texture, None);
+                    ui.set_min_width(350.0); // Simulate a wide expanded control.
+                });
+                width = ctx.available_rect().left();
+            });
+            width
+        };
+        let mut edge = frame(0.0, None);
+        for target in [160.0, 410.0, 120.0] {
+            frame(edge, None);
+            frame(edge, Some(true));
+            let dragged = frame(target, None);
+            frame(target, Some(false));
+            edge = frame(target, None);
+            assert!((dragged - target).abs() < 1.0 && (edge - target).abs() < 1.0,
+                "target {target}, dragged {dragged}, released {edge}");
+        }
     }
 }
