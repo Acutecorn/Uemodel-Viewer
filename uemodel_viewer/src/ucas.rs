@@ -287,6 +287,29 @@ const CLASS_SKELETAL_MESH: u64 = 0x42d9_3e6a_cfce_1861;
 const CLASS_MATERIAL_INSTANCE: u64 = 0x7f72_53ab_5570_e48f;
 const CLASS_TEXTURE_2D: u64 = 0x5b93_bca7_96d1_fa6f;
 
+/// Zen stores payloads in Serialize command order. Cooked offsets describe
+/// the original package and can point into a different export after cooking.
+fn bundle_offsets(entries: &[u8], exports: &[(u64, u64, String)], cooked: u64) -> Option<Vec<u64>> {
+    if entries.len() != exports.len().checked_mul(16)? {
+        return None;
+    }
+    let mut offsets = vec![None; exports.len()];
+    let mut next = cooked;
+    for command in entries.chunks_exact(8) {
+        let index = le(&command[..4]) as usize;
+        let slot = offsets.get_mut(index)?;
+        match le(&command[4..]) {
+            0 => continue, // Create has no payload
+            1 if slot.is_none() => {
+                *slot = Some(next);
+                next = next.checked_add(exports[index].1)?;
+            }
+            _ => return None,
+        }
+    }
+    offsets.into_iter().collect()
+}
+
 /// Unreal 5.0 to 5.2 zen package header. Later versions add tables between
 /// the export map and the names and are refused instead of misread.
 fn read_header5(d: &[u8]) -> Result<Header> {
@@ -300,7 +323,7 @@ fn read_header5(d: &[u8]) -> Result<Header> {
     let import_map = c.i32()? as usize;
     let export_map = c.i32()? as usize;
     let bundle = c.i32()? as usize;
-    let _graph = c.i32()?;
+    let graph = c.i32()?;
     ensure!(hashes <= import_map && import_map <= export_map && export_map <= bundle && bundle <= d.len(), "this Unreal 5 package version is not supported");
     if versioned {
         c.take(16)?;
@@ -355,6 +378,14 @@ fn read_header5(d: &[u8]) -> Result<Header> {
         classes.push(le(&b[32..40]));
         if i == 0 {
             first_global = le(&b[56..64]);
+        }
+    }
+    // Keep the cooked-offset fallback for layouts without this command table.
+    if classes.contains(&CLASS_SKELETAL_MESH) && graph >= 0 && graph as u64 <= header_size {
+        if let Some(offsets) = d.get(bundle..graph as usize).and_then(|b| bundle_offsets(b, &exports, cooked)) {
+            for (export, offset) in exports.iter_mut().zip(offsets) {
+                export.0 = offset;
+            }
         }
     }
     Ok(Header { names, export_data: header_size as usize, exports, imports, first_global, ue5: true, delta: header_size as i64 - cooked as i64, classes, bulk })
@@ -465,10 +496,10 @@ fn skip_properties(c: &mut Cur, names: &[String]) -> Result<bool> {
                     has_vertex_colors = value;
                 }
             }
-            "ByteProperty" | "EnumProperty" | "ArrayProperty" => {
+            "ByteProperty" | "EnumProperty" | "ArrayProperty" | "SetProperty" => {
                 fname(c, names)?;
             }
-            "SetProperty" | "MapProperty" => {
+            "MapProperty" => {
                 fname(c, names)?;
                 fname(c, names)?;
             }
@@ -500,7 +531,11 @@ fn bulk<'a>(c: &mut Cur<'a>) -> Result<(usize, usize, &'a [u8])> {
 fn find_native_start(c: &mut Cur, h: &Header) -> Result<bool> {
     let from = c.p;
     let limit = (from + 1024).min(c.d.len());
-    for p in from..limit {
+    // Mods may retain tagged properties, including large LODInfo arrays.
+    // Probe on a separate cursor so unversioned packages keep the old scan.
+    let mut tagged = Cur::new(c.d, from);
+    let candidate = skip_properties(&mut tagged, &h.names).ok().map(|colors| (tagged.p, colors));
+    for (p, colors) in candidate.into_iter().chain((from..limit).map(|p| (p, false))) {
         let mut t = Cur::new(c.d, p);
         let ok = (|| -> Result<bool> {
             let guid = t.i32()?;
@@ -540,7 +575,7 @@ fn find_native_start(c: &mut Cur, h: &Header) -> Result<bool> {
         .unwrap_or(false);
         if ok {
             c.p = p;
-            return Ok(false);
+            return Ok(colors);
         }
     }
     bail!("could not find the mesh data in this Unreal 5 package")
@@ -548,22 +583,19 @@ fn find_native_start(c: &mut Cur, h: &Header) -> Result<bool> {
 
 fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> String) -> Result<Model> {
     let h = read_header(d, ue5)?;
-    // Packages with morph targets list those first; the mesh is the export
-    // named like the package. Serial offsets are relative to the first export.
-    let first = h.exports.first().ok_or_else(|| anyhow!("package has no exports"))?.0;
-    let (offset, size, _) = h
-        .exports
-        .iter()
-        .find(|e| e.2.eq_ignore_ascii_case(name))
-        .or_else(|| h.exports.iter().max_by_key(|e| e.1))
+    let is_mesh = |i: usize| h.classes.get(i) == Some(&CLASS_SKELETAL_MESH);
+    let named = |i: usize| h.exports[i].2.eq_ignore_ascii_case(name);
+    let indices = 0..h.exports.len();
+    let index = indices.clone().find(|&i| is_mesh(i) && named(i))
+        .or_else(|| indices.clone().find(|&i| is_mesh(i)))
+        .or_else(|| indices.clone().find(|&i| named(i)))
+        .or_else(|| indices.max_by_key(|&i| h.exports[i].1))
         .ok_or_else(|| anyhow!("package has no exports"))?;
-    let _ = first;
+    let (offset, size, _) = &h.exports[index];
     let start = h.start(*offset);
     ensure!(start <= d.len() as u64, "the mesh export lies outside the package");
-    let end = (start + size).min(d.len() as u64) as usize;
+    let end = start.saturating_add(*size).min(d.len() as u64) as usize;
     let mut c = Cur::new(&d[..end], start as usize);
-    // Unreal 5 cooks properties without names, so the native data is found
-    // by what it looks like instead of by walking the properties.
     let has_vertex_colors = if h.ue5 { find_native_start(&mut c, &h)? } else { skip_properties(&mut c, &h.names)? };
     if c.i32()? != 0 {
         c.take(16)?; // object guid
@@ -639,8 +671,10 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
         let base = c.u32()? as usize;
         let cloth = c.count(4)?;
         for _ in 0..cloth {
-            let n = c.count(1)?;
-            c.take(n)?;
+            // UE5 FMeshToMeshVertData: three float4s, four u16s, weight and padding.
+            let stride = if h.ue5 { 64 } else { 1 };
+            let n = c.count(stride)?;
+            c.take(n * stride)?;
         }
         let bone_map_len = c.count(2)?;
         let bone_map: Vec<u16> = c.take(bone_map_len * 2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
@@ -731,6 +765,10 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
     let (_, _, weight_data) = bulk(&mut c)?;
     let (ib, wb) = (if wide_index { 2 } else { 1 }, if wide_weight { 2 } else { 1 });
     let stride = max_influences * (ib + wb);
+    for section in &sections {
+        ensure!(section.base <= vertex_count && section.vertices <= vertex_count - section.base,
+            "section is outside the vertex buffer");
+    }
     let mut skin: Vec<Vec<(u16, f32)>> = Vec::new();
     if !variable && max_influences > 0 && max_influences <= 16 && weight_data.len() == stride * vertex_count {
         for s in &sections {
@@ -791,7 +829,6 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
     let mut lod = Lod { name: "LOD 0".into(), positions, normals, uvs, indices, colors, sections: Vec::new(), skin };
     for s in &sections {
         ensure!(s.first + s.triangles * 3 <= lod.indices.len(), "section is outside the index buffer");
-        ensure!(s.base + s.vertices <= vertex_count, "section is outside the vertex buffer");
         lod.sections.push(Section {
             material: slots.get(s.material).map(|s| s.0.clone()).unwrap_or_else(|| format!("Material {}", s.material)),
             material_path: slots.get(s.material).map(|s| s.1.clone()).unwrap_or_default(),
@@ -844,7 +881,54 @@ fn read_tag(c: &mut Cur, names: &[String]) -> Result<Option<Tag>> {
     Ok(Some(Tag { name, kind, size: size as usize }))
 }
 
-/// Unreal 5 cooks properties without their names, which would need the
+/// Some cooked UE5 mods retain FPropertyTag headers, including a single
+/// struct header shared by all elements of TextureParameterValues.
+fn tagged_texture_parameters5(data: &[u8], names: &[String], imports: &[u64]) -> Result<Vec<(String, u64)>> {
+    let mut material = Cur::new(data, 0);
+    while let Some(tag) = read_tag(&mut material, names)? {
+        let bytes = material.take(tag.size)?;
+        if tag.name != "TextureParameterValues" || tag.kind != "ArrayProperty" {
+            continue;
+        }
+        let mut array = Cur::new(bytes, 0);
+        let count = array.count(8)?; // at least a terminating None per element
+        let mut out = Vec::new();
+        if count == 0 {
+            return Ok(out);
+        }
+        let inner = read_tag(&mut array, names)?.ok_or_else(|| anyhow!("missing texture array header"))?;
+        ensure!(inner.kind == "StructProperty", "unexpected texture array type");
+        for _ in 0..count {
+            let mut parameter = None;
+            let mut object = 0;
+            while let Some(field) = read_tag(&mut array, names)? {
+                let mut value = Cur::new(array.take(field.size)?, 0);
+                match (field.name.as_str(), field.kind.as_str()) {
+                    ("ParameterInfo", "StructProperty") => {
+                        while let Some(info) = read_tag(&mut value, names)? {
+                            let bytes = value.take(info.size)?;
+                            if info.name == "Name" && info.kind == "NameProperty" {
+                                parameter = Some(fname(&mut Cur::new(bytes, 0), names)?);
+                            }
+                        }
+                    }
+                    ("ParameterValue", "ObjectProperty") => object = value.i32()?,
+                    _ => {}
+                }
+            }
+            if object < 0 {
+                let index = (-(object as i64) - 1) as usize;
+                if let (Some(name), Some(&hash)) = (parameter, imports.get(index)) {
+                    out.push((name, hash));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    bail!("no tagged texture parameter array")
+}
+
+/// Unversioned UE5 properties lack names, which would need the
 /// game's class layouts to read. Texture parameters are recognisable by
 /// their fixed layout, so they are found by scanning for it: parameter name
 /// (8 bytes), association (1), index (4), the texture as an object index
@@ -879,6 +963,15 @@ fn scan_texture_parameters(d: &[u8], h: &Header) -> Vec<(String, u64)> {
 fn parse_material_textures(d: &[u8], ue5: bool) -> Result<Vec<(String, u64)>> {
     let h = read_header(d, ue5)?;
     if ue5 {
+        if let Some(&(offset, size, _)) = h.exports.first() {
+            let start = h.start(offset) as usize;
+            let end = start.saturating_add(size as usize).min(d.len());
+            if let Some(data) = d.get(start..end) {
+                if let Ok(values) = tagged_texture_parameters5(data, &h.names, &h.imports) {
+                    return Ok(values);
+                }
+            }
+        }
         return Ok(scan_texture_parameters(d, &h));
     }
     let mut c = Cur::new(d, h.start(h.exports.first().map_or(0, |e| e.0)) as usize);
@@ -1185,6 +1278,82 @@ impl Container {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ue5_tagged_texture_import() {
+        let names = ["None", "TextureParameterValues", "ArrayProperty", "StructProperty",
+            "TextureParameterValue", "ParameterInfo", "MaterialParameterInfo", "Name",
+            "NameProperty", "BaseColor", "ParameterValue", "ObjectProperty"].map(String::from);
+        fn tag(name: u32, kind: u32, subtype: u32, value: &[u8]) -> Vec<u8> {
+            let mut b: Vec<u8> = [name, 0, kind, 0, value.len() as u32, 0]
+                .into_iter().flat_map(u32::to_le_bytes).collect();
+            if subtype != 0 {
+                b.extend((subtype as u64).to_le_bytes());
+                if kind == 3 {
+                    b.extend([0; 16]);
+                }
+            }
+            b.push(0);
+            b.extend_from_slice(value);
+            b
+        }
+        let mut info = tag(7, 8, 0, &9u64.to_le_bytes());
+        info.extend([0; 8]);
+        let mut item = tag(5, 3, 6, &info);
+        item.extend(tag(10, 11, 0, &(-2i32).to_le_bytes()));
+        item.extend([0; 8]);
+        let mut array = 1u32.to_le_bytes().to_vec();
+        array.extend(tag(1, 3, 4, &item));
+        let data = tag(1, 2, 3, &array);
+        let parse = |bytes: &[u8]| tagged_texture_parameters5(bytes, &names, &[11, 22]);
+        assert_eq!(parse(&data).unwrap(), vec![("BaseColor".to_owned(), 22)]);
+        assert!(parse(&data[..data.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn reordered_bundle_and_invalid_commands() {
+        let exports = vec![(100, 12, String::new()), (112, 34, String::new())];
+        let mut data: Vec<u8> = [1u32, 0, 0, 0, 1, 1, 0, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(bundle_offsets(&data, &exports, 100), Some(vec![134, 100]));
+        assert!(bundle_offsets(&data[..24], &exports, 100).is_none());
+        data[24] = 1;
+        assert!(bundle_offsets(&data, &exports, 100).is_none());
+        data[24] = 2;
+        assert!(bundle_offsets(&data, &exports, 100).is_none());
+    }
+
+    #[test]
+    #[ignore = "set NIKKE_UCAS to NikkeAde_BunnyGirl_P.ucas with its matching .utoc"]
+    fn nikke_ade_all_meshes() {
+        let path = std::env::var_os("NIKKE_UCAS").unwrap();
+        let container = Container::open(Path::new(&path)).unwrap();
+        assert_eq!(container.models.len(), 12);
+        let mut selected = false;
+        for entry in &container.models {
+            let model = container.load(entry).unwrap();
+            let lod = &model.lods[0];
+            assert!(!lod.positions.is_empty() && !lod.indices.is_empty());
+            assert!(lod.indices.iter().all(|&i| (i as usize) < lod.positions.len()));
+            if entry.name.ends_with("/Nikke_Ade/1") {
+                let cache = std::env::temp_dir().join(format!("nikke-ue5-{}", std::process::id()));
+                let slots: Vec<_> = lod.sections.iter()
+                    .map(|s| (s.material.as_str(), s.material_path.as_str())).collect();
+                let materials = container.materials(&slots, &cache, &|msg| panic!("{msg}"));
+                for (slot, texture) in [
+                    ("mi_nikkeade_ear", "NikkeAde_Ear_Base_color"),
+                    ("nikkeade_outfit_inst", "NikkeAde_Outfit_Base_color"),
+                    ("crystal_inst", "crystal_D"),
+                ] {
+                    assert!(materials[slot].textures.iter().any(|t| {
+                        t.name == texture && t.path.as_ref().is_some_and(|p| p.is_file())
+                    }), "missing {texture} for {slot}");
+                }
+                selected = true;
+                assert_eq!((lod.positions.len(), lod.indices.len(), lod.sections.len()), (2845, 13314, 4));
+            }
+        }
+        assert!(selected);
+    }
 
     #[test]
     fn rejects_garbage() {
