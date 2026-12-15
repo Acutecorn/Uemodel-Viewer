@@ -142,12 +142,13 @@ pub struct Options {
     pub normal_maps: bool,
     pub packed_maps: bool,
     pub background: [f32; 3],
+    pub preserve_backdrop: bool,
     pub cull_backfaces: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { shading: Shading::Textured, wireframe: false, grid: true, skeleton: false, normal_maps: true, packed_maps: true, background: [0.105, 0.115, 0.13], cull_backfaces: false }
+        Self { preserve_backdrop: false, shading: Shading::Textured, wireframe: false, grid: true, skeleton: false, normal_maps: true, packed_maps: true, background: [0.105, 0.115, 0.13], cull_backfaces: false }
     }
 }
 
@@ -424,7 +425,9 @@ impl Renderer {
             gl.clear_color(r, g, b, 1.0);
             gl.depth_mask(true);
             gl.clear_depth_f32(1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            // The themed preview has already painted its background in egui.
+            let color = if options.preserve_backdrop { 0 } else { glow::COLOR_BUFFER_BIT };
+            gl.clear(color | glow::DEPTH_BUFFER_BIT);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
             gl.disable(glow::BLEND);

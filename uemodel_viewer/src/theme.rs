@@ -4,33 +4,40 @@
 use crate::appearance::{Re4, TEAL};
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, Vec2};
 
-pub fn backdrop(ctx: &egui::Context, game: Re4, village: &mut Option<egui::TextureHandle>) {
-    let painter = ctx.layer_painter(egui::LayerId::background());
-    let rect = ctx.screen_rect();
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
+    if let Some(dir) = std::env::var_os("WINDIR") {
+        let path = std::path::PathBuf::from(dir).join("Fonts");
+        if let Ok(data) = std::fs::read(path.join("georgia.ttf")).or_else(|_| std::fs::read(path.join("times.ttf"))) {
+            fonts.font_data.insert("re4".into(), egui::FontData::from_owned(data).into());
+            family.insert(0, "re4".into());
+        }
+    }
+    fonts.families.insert(egui::FontFamily::Name("re4".into()), family);
+    ctx.set_fonts(fonts);
+}
+
+pub fn backdrop(ctx: &egui::Context, game: Re4, cached: &mut Option<(Re4, egui::TextureHandle)>) {
+    if cached.as_ref().map(|(key, _)| *key) != Some(game) {
+        let bytes: &[u8] = match game {
+            Re4::Remake => include_bytes!("village.jpg"),
+            Re4::Original => include_bytes!("case.jpg"),
+        };
+        let image = image::load_from_memory(bytes).expect("embedded backdrop").into_rgba8();
+        let size = [image.width() as usize, image.height() as usize];
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+        *cached = Some((game, ctx.load_texture("backdrop", pixels, egui::TextureOptions::LINEAR)));
+    }
+    let (_, texture) = cached.as_ref().unwrap();
+    let mut rect = ctx.available_rect();
     if game == Re4::Remake {
-        let texture = village.get_or_insert_with(|| {
-            let image = image::load_from_memory(include_bytes!("village.jpg")).expect("embedded village").into_rgba8();
-            let size = [image.width() as usize, image.height() as usize];
-            ctx.load_texture("village", egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), egui::TextureOptions::LINEAR)
-        });
         let size = texture.size_vec2();
         let scale = (rect.width() / size.x).max(rect.height() / size.y);
-        painter.image(texture.id(), Rect::from_center_size(rect.center(), size * scale), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-        return;
+        rect = Rect::from_center_size(rect.center(), size * scale);
     }
-
-    *village = None;
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(38, 39, 28));
-    let grid = Stroke::new(1.0, Color32::from_rgb(80, 77, 56));
-    for x in (0..rect.width() as usize).step_by(28) {
-        painter.vline(rect.left() + x as f32, rect.y_range(), grid);
-    }
-    for y in (0..rect.height() as usize).step_by(28) {
-        painter.hline(rect.x_range(), rect.top() + y as f32, grid);
-    }
-    for (inset, width, rgb) in [(2.0, 4.0, [71, 55, 43]), (5.0, 2.0, [204, 174, 128]), (7.0, 2.0, [10, 10, 8])] {
-        painter.rect_stroke(rect.shrink(inset), 5.0, Stroke::new(width, Color32::from_rgb(rgb[0], rgb[1], rgb[2])), egui::StrokeKind::Inside);
-    }
+    ctx.layer_painter(egui::LayerId::background()).with_clip_rect(ctx.available_rect())
+        .image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
 }
 
 pub fn lod_gauge(ui: &Ui, rect: Rect, lod: usize, count: usize) {

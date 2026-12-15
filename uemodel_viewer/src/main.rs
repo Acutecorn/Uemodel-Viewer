@@ -441,7 +441,7 @@ struct App {
     tab: Tab,
     finder: Finder,
     settings: SettingsTab,
-    village: Option<egui::TextureHandle>,
+    backdrop: Option<(appearance::Re4, egui::TextureHandle)>,
     /// What the Viewer tab shows.
     scene: Stage,
     /// The model beside the file list.
@@ -902,15 +902,35 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             None => {
-                let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                let mut size = ui.available_size();
+                let caption = self.settings.settings.appearance.re4.is_some() && !self.beside.parts.is_empty() && size.y > 240.0;
+                if caption {
+                    size.y -= 92.0;
+                }
+                let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
                 if self.beside.parts.is_empty() {
                     hint(ui, rect, "Select a model to preview it");
                 } else {
-                    let options = self.view_options();
+                    let mut options = self.view_options();
+                    let look = self.settings.settings.appearance;
+                    if look.re4.is_some() && look.background.is_none() {
+                        options.preserve_backdrop = true;
+                        options.grid = false;
+                    }
                     self.beside.draw(ui, rect, &response, options, None);
                     if self.settings.settings.appearance.re4 == Some(appearance::Re4::Original) {
                         let part = &self.beside.parts[0];
                         theme::lod_gauge(ui, rect, part.lod, part.model.lods.len());
+                    }
+                    if caption {
+                        let part = &self.beside.parts[0];
+                        ui.vertical_centered(|ui| {
+                            ui.separator();
+                            ui.add(egui::Label::new(egui::RichText::new(part.model.name.to_uppercase()).size(21.0)).truncate());
+                            if let Some(lod) = part.model.lods.get(part.lod) {
+                                ui.label(format!("{} vertices   ·   {} triangles", lod.positions.len(), lod.indices.len() / 3));
+                            }
+                        });
                     }
                 }
             }
@@ -1033,11 +1053,6 @@ impl eframe::App for App {
         }
         let appearance = self.settings.settings.appearance;
         let modern = appearance.modern && appearance.re4.is_none();
-        if let Some(game) = appearance.re4.filter(|_| appearance.background.is_none()) {
-            theme::backdrop(ctx, game, &mut self.village);
-        } else {
-            self.village = None;
-        }
         theme::set(ctx, modern);
         let parts = self.scene.parts.len();
         if modern {
@@ -1076,11 +1091,15 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if let Some(game) = appearance.re4 {
                         ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
-                        ui.strong("UEModel Previewer");
+                        ui.add_space(12.0);
+                        if ui.available_width() > 740.0 {
+                            ui.label(egui::RichText::new("✥   UEModel Previewer").size(21.0));
+                            ui.add_space((ui.available_width() * 0.5 - 310.0).max(0.0));
+                        }
                         ui.separator();
                         for (tab, label) in [(Tab::Files, "Files"), (Tab::Viewer, "Viewer"), (Tab::Settings, "Settings")] {
                             let title = if tab == Tab::Viewer && parts > 1 { format!("Viewer ({parts})") } else { label.to_owned() };
-                            let title = egui::RichText::new(title).size(18.0);
+                            let title = egui::RichText::new(title).size(22.0);
                             let original = game == appearance::Re4::Original;
                             let title = if original { title.italics() } else { title };
                             let response = ui.add(egui::Button::new(title).selected(self.tab == tab).frame(original));
@@ -1106,6 +1125,12 @@ impl eframe::App for App {
                     ui.toggle_value(&mut self.console_open, "Console");
                 });
             });
+        }
+
+        if let Some(game) = appearance.re4.filter(|_| appearance.background.is_none()) {
+            theme::backdrop(ctx, game, &mut self.backdrop);
+        } else {
+            self.backdrop = None;
         }
 
         // Errors open the console by themselves.
@@ -1137,7 +1162,7 @@ impl eframe::App for App {
             Tab::Files => {
                 // Taken out so that the list can draw the preview, which needs `self`.
                 let mut finder = std::mem::take(&mut self.finder);
-                let request = finder.show(ctx, |ui| self.preview_pane(ui));
+                let request = finder.show(ctx, appearance.re4, |ui| self.preview_pane(ui));
                 self.finder = finder;
                 match request {
                     Some(Request::Open(paths)) => {
@@ -1214,7 +1239,7 @@ fn main() -> eframe::Result<()> {
                 session: session.clone(),
                 finder: Finder::load(),
                 settings: SettingsTab::load(),
-                village: None,
+                backdrop: None,
                 scene: Stage::new(gl)?,
                 beside: Stage::new(gl)?,
                 current: 0,
@@ -1229,6 +1254,7 @@ fn main() -> eframe::Result<()> {
                 picker: None,
             };
             app.finder.remember(&session.format, &session.hidden_folders);
+            theme::install_fonts(&cc.egui_ctx);
             app.settings.settings.appearance.apply(&cc.egui_ctx);
             if let Some(folder) = app.settings.settings.default_folder.clone() {
                 app.finder.use_folder(folder);

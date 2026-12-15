@@ -167,6 +167,13 @@ impl Appearance {
         }
 
         if let Some(game) = self.re4 {
+            for font in style.text_styles.values_mut() {
+                if font.family == egui::FontFamily::Proportional {
+                    font.family = egui::FontFamily::Name("re4".into());
+                }
+            }
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+            style.spacing.item_spacing = egui::vec2(9.0, 6.0);
             let v = &mut style.visuals;
             let (base, trim, accent, selected) = match game {
                 Re4::Remake => ([13, 19, 26], [125, 113, 95], [255, 190, 108], [99, 58, 28]),
@@ -176,7 +183,7 @@ impl Appearance {
             let glow = egui::Stroke::new(1.0, color(accent));
             if self.background.is_none() {
                 *v = egui::Visuals::dark();
-                v.panel_fill = color(base).gamma_multiply(0.65);
+                v.panel_fill = color(base).gamma_multiply(0.48);
                 v.window_fill = color(base);
                 v.faint_bg_color = color(base).gamma_multiply(0.55);
                 v.extreme_bg_color = mix(color(base), Color32::BLACK, 0.5);
