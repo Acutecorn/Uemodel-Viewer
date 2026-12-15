@@ -190,6 +190,16 @@ pub fn tag(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
 }
 
+/// ComboBox starts a nested horizontal layout at interact_size.y. Reserve
+/// the full padded height before laying out any controls, including wrapped rows.
+pub fn align_toolbar(ui: &mut Ui) {
+    let content = ui.text_style_height(&egui::TextStyle::Button).max(ui.spacing().icon_width);
+    let spacing = ui.spacing_mut();
+    let height = spacing.interact_size.y.max(content + 2.0 * spacing.button_padding.y);
+    spacing.interact_size.y = height;
+    spacing.button_padding.y = (height - content) * 0.5;
+}
+
 /// A button in the accent color, for the one thing a panel is mostly about.
 pub fn primary(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
     let button = egui::Button::new(egui::RichText::new(text).strong());
@@ -266,6 +276,41 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
             painter.rect_stroke(Rect::from_center_size(c, Vec2::new(22.0, 18.0)), 3.0, stroke, egui::StrokeKind::Middle);
             painter.add(Shape::line(vec![at(-6.0, -3.0), at(-2.0, 0.0), at(-6.0, 3.0)], stroke));
             painter.line_segment([at(1.0, 4.0), at(6.0, 4.0)], stroke);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::appearance::Appearance;
+
+    #[test]
+    fn toolbar_dropdowns_stay_level() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        for (modern, game_theme) in [
+            (true, None), (false, None), (false, Some(GameTheme::Remake)),
+            (false, Some(GameTheme::Original)), (false, Some(GameTheme::StellarBlade)),
+        ] {
+            for font_size in [10.0, 13.0, 18.0, 22.0] {
+                Appearance { modern, game_theme, font_size, ..Default::default() }.apply(&ctx);
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        align_toolbar(ui);
+                        ui.horizontal_wrapped(|ui| {
+                            let button = ui.button("Open model").rect;
+                            ui.separator();
+                            for label in ["Textured", "All games", "Name"] {
+                                let menu = egui::ComboBox::from_id_salt(label).selected_text(label)
+                                    .show_ui(ui, |_| {}).response.rect;
+                                assert!((menu.center().y - button.center().y).abs() <= 1.0,
+                                    "{label} at {font_size} pt: {button:?} vs {menu:?}");
+                            }
+                        });
+                    });
+                });
+            }
         }
     }
 }

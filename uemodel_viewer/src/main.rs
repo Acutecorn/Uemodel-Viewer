@@ -675,6 +675,7 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        theme::align_toolbar(ui);
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open model").on_hover_text("Replace what is shown. Several files can be picked.").clicked() {
                 if let Some(paths) = Self::choose_files() {

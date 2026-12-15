@@ -659,6 +659,7 @@ impl Finder {
             toolbar = toolbar.inner_margin(egui::Margin { left: pad, right: 12, top: pad, bottom: 10 });
         }
         egui::TopBottomPanel::top("finder_toolbar").frame(toolbar).show(ctx, |ui| {
+            theme::align_toolbar(ui);
             let scanning = self.receiver.is_some();
             let shown = self.visible().len();
             if let Some(game) = game {
@@ -722,7 +723,10 @@ impl Finder {
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Search:");
-                let search = egui::TextEdit::singleline(&mut self.query).id(search_id).hint_text("name, folder or tag  (Ctrl+F)").desired_width(280.0).margin(egui::vec2(8.0, 5.0));
+                let search = egui::TextEdit::singleline(&mut self.query).id(search_id)
+                    .hint_text("name, folder or tag  (Ctrl+F)").desired_width(280.0)
+                    .margin(egui::vec2(8.0, 0.0)).vertical_align(egui::Align::Center)
+                    .min_size(egui::vec2(0.0, ui.spacing().interact_size.y));
                 ui.add(search);
                 if ui.add_enabled(!self.query.is_empty(), egui::Button::new("✖")).on_hover_text("Clear the search").clicked() {
                     self.query.clear();
