@@ -1086,10 +1086,61 @@ impl eframe::App for App {
                 };
                 ui.label(egui::RichText::new(title).size(20.0).strong().color(ui.visuals().widgets.hovered.fg_stroke.color));
             });
+        } else if appearance.re4 == Some(appearance::Re4::Original) {
+            egui::TopBottomPanel::top("original_tabs").frame(egui::Frame::NONE).show(ctx, |ui| {
+                let viewer = if parts > 1 { format!("Viewer ({parts})") } else { "Viewer".to_owned() };
+                let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
+                            (Some(Tab::Settings), "Settings"), (None, "Console")];
+                let width = ui.available_width();
+                let size = (width / 34.0).clamp(14.0, 32.0);
+                let font = egui::FontId::new(size, egui::FontFamily::Name("original".into()));
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(width, size + 28.0), egui::Sense::hover());
+                let p = ui.painter();
+                // Rolled steel rail with a narrow highlight along each lip.
+                for (start, end, shade) in [(0.0, 0.06, 23), (0.06, 0.09, 108), (0.09, 0.18, 39),
+                                             (0.18, 0.84, 55), (0.84, 0.92, 37), (0.92, 0.95, 86), (0.95, 1.0, 18)] {
+                    let mut band = bar;
+                    band.min.y = bar.top() + bar.height() * start;
+                    band.max.y = bar.top() + bar.height() * end;
+                    p.rect_filled(band, 0.0, egui::Color32::from_rgb(shade, shade, shade - 4));
+                }
+                let span = width.min(size * 35.0);
+                for (i, (tab, label)) in tabs.into_iter().enumerate() {
+                    let center = bar.center() + egui::vec2((i as f32 - 1.5) * span / 4.0, 0.0);
+                    let hit = egui::Rect::from_center_size(center, egui::vec2(span / 4.0, bar.height()));
+                    let response = ui.interact(hit, ui.id().with(i), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        if let Some(tab) = tab {
+                            self.tab = tab;
+                        } else {
+                            self.console_open = !self.console_open;
+                        }
+                    }
+                    let active = tab.map_or(self.console_open, |tab| self.tab == tab);
+                    let hot = response.hovered() || response.has_focus();
+                    let ink = if active || hot { egui::Color32::from_rgb(239, 233, 205) } else { egui::Color32::from_rgb(184, 182, 169) };
+                    let mut face = font.clone();
+                    face.size = size.min((hit.width() - size * 1.3) / (0.61 * label.len() as f32)).max(10.0);
+                    let text = p.layout_no_wrap(label.to_owned(), face, ink);
+                    let origin = center - text.size() * 0.5 + egui::vec2(size * 0.55, 0.0);
+                    let stud = egui::pos2(origin.x - size * 0.65, center.y);
+                    let radius = size * 0.4;
+                    p.circle_filled(stud, radius, egui::Color32::BLACK);
+                    p.circle_filled(stud, radius * 0.91, egui::Color32::from_rgb(133, 122, 105));
+                    p.circle_filled(stud, radius * 0.77, egui::Color32::from_rgb(30, 24, 19));
+                    let light = if active { egui::Color32::from_rgb(166, 163, 106) } else { egui::Color32::from_rgb(79, 65, 52) };
+                    p.circle_filled(stud - egui::vec2(1.0, 1.0), radius * 0.61, light);
+                    p.circle_filled(stud - egui::vec2(0.25, 0.3) * radius, radius * 0.21, ink);
+                    for offset in [egui::vec2(-1.0, -1.0), egui::vec2(1.0, 2.0)] {
+                        p.galley_with_override_text_color(origin + offset, text.clone(), egui::Color32::BLACK);
+                    }
+                    p.galley(origin, text, ink);
+                }
+            });
         } else {
             egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(game) = appearance.re4 {
+                    if appearance.re4 == Some(appearance::Re4::Remake) {
                         ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
                         ui.add_space(12.0);
                         if ui.available_width() > 740.0 {
@@ -1100,9 +1151,7 @@ impl eframe::App for App {
                         for (tab, label) in [(Tab::Files, "Files"), (Tab::Viewer, "Viewer"), (Tab::Settings, "Settings")] {
                             let title = if tab == Tab::Viewer && parts > 1 { format!("Viewer ({parts})") } else { label.to_owned() };
                             let title = egui::RichText::new(title).size(22.0);
-                            let original = game == appearance::Re4::Original;
-                            let title = if original { title.italics() } else { title };
-                            let response = ui.add(egui::Button::new(title).selected(self.tab == tab).frame(original));
+                            let response = ui.add(egui::Button::new(title).selected(self.tab == tab).frame(false));
                             if response.clicked() {
                                 self.tab = tab;
                             }

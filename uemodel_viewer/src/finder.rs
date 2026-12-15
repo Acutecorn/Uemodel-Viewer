@@ -172,7 +172,6 @@ pub struct Finder {
     /// The tags being typed, and the file they belong to.
     tag_edit: Option<(String, String)>,
     preview: bool,
-    more_controls: bool,
     /// A selection waiting to be previewed.
     pending_preview: Option<(PathBuf, Instant)>,
     scroll_to_selected: bool,
@@ -206,7 +205,6 @@ impl Default for Finder {
             tag_filter: None,
             tag_edit: None,
             preview: true,
-            more_controls: false,
             pending_preview: None,
             scroll_to_selected: false,
         }
@@ -663,41 +661,10 @@ impl Finder {
             if let Some(game) = game {
                 ui.horizontal(|ui| {
                     let title = egui::RichText::new("Files").size(33.0).strong();
-                    ui.label(if game == crate::appearance::Re4::Original { title.italics() } else { title });
-                    if scanning {
-                        ui.spinner();
-                    }
+                    ui.label(if game == crate::appearance::Re4::Original { title.family(egui::FontFamily::Name("original".into())) } else { title });
                     ui.label(format!("  ·  {shown} results"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if self.more_controls { "Less" } else { "More…" };
-                        ui.toggle_value(&mut self.more_controls, label).on_hover_text("Filters, paths, preview and file actions");
-                    });
                 });
                 ui.separator();
-                if !self.more_controls {
-                    let root = self.root.as_ref().map_or_else(|| "Choose folder…".to_owned(), |p| p.display().to_string());
-                    let folder = egui::Button::new(format!("▸   {root}")).truncate().min_size(egui::vec2(ui.available_width(), 30.0));
-                    if ui.add_enabled(!scanning, folder).on_hover_text("Choose folder").clicked() {
-                        self.choose_root();
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        let width = (ui.available_width() - 220.0).max(100.0);
-                        ui.add(egui::TextEdit::singleline(&mut self.query).id(search_id)
-                            .hint_text("Search files…   (Ctrl+F)").desired_width(width).margin(egui::vec2(8.0, 5.0)));
-                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-                            ui.memory_mut(|m| m.request_focus(search_id));
-                        }
-                        if ui.button("✖").on_hover_text("Clear search").clicked() {
-                            self.query.clear();
-                        }
-                        egui::ComboBox::from_id_salt("format").width(130.0).selected_text(self.format.label()).show_ui(ui, |ui| {
-                            for format in Format::options(self.re.show_in_files) {
-                                ui.selectable_value(&mut self.format, format, format.label());
-                            }
-                        });
-                    });
-                    return;
-                }
             }
             ui.horizontal_wrapped(|ui| {
                 if theme::primary(ui, !scanning, "Choose folder…").clicked() {
@@ -734,11 +701,13 @@ impl Finder {
                     let selected = self.selected_path().filter(|_| self.preview);
                     self.pending_preview = selected.map(|p| (p, Instant::now()));
                 }
-                ui.separator();
+                if scanning || !themed {
+                    ui.separator();
+                }
                 if scanning {
                     ui.spinner();
                     ui.label(format!("Scanning: {} entries checked, {shown} found", self.scanned_count));
-                } else {
+                } else if !themed {
                     ui.label(format!("{shown} result(s)"));
                 }
             });
@@ -806,20 +775,11 @@ impl Finder {
         self.picked.retain(|i| visible.contains(i));
         action = action.or(self.keyboard(ctx, &visible, search_id));
 
-        let compact = themed && !self.more_controls;
         let mut footer = theme::frame(ctx, egui::Frame::side_top_panel(&ctx.style()));
         if themed {
             footer = footer.inner_margin(egui::Margin { left: pad, right: 12, top: 10, bottom: pad });
         }
         egui::TopBottomPanel::bottom("finder_actions").frame(footer).show(ctx, |ui| {
-            if compact && self.tag_edit.is_none() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Enter   Open      S   Favorite");
-                    ui.separator();
-                    ui.add(egui::Label::new(&self.status).truncate());
-                });
-                return;
-            }
             let selected = self.selected_path();
             let picked = self.picked_paths(&visible);
             ui.horizontal_wrapped(|ui| {
@@ -874,7 +834,7 @@ impl Finder {
             let text_height = ui.text_style_height(&egui::TextStyle::Body);
             let row_height = (text_height + 10.0).max(24.0);
             // Dates make way for the preview.
-            let dates = !self.preview && !compact;
+            let dates = !self.preview;
             let picked = self.picked_paths(&visible);
             let scroll_to = std::mem::take(&mut self.scroll_to_selected)
                 .then(|| visible.iter().position(|&i| Some(i) == self.selected))
@@ -885,12 +845,11 @@ impl Finder {
                 .resizable(true)
                 .sense(egui::Sense::click())
                 .column(Column::exact(row_height + 4.0));
-            if compact {
-                table = table.id_salt("re4_files");
-            } else {
-                table = table.column(Column::initial(if dates { 260.0 } else { 220.0 }).at_least(100.0).clip(true));
+            if themed {
+                table = table.cell_layout(egui::Layout::left_to_right(egui::Align::Center));
             }
-            table = table.column(Column::remainder().at_least(120.0).clip(true))
+            table = table.column(Column::initial(if dates { 260.0 } else { 220.0 }).at_least(100.0).clip(true))
+                .column(Column::remainder().at_least(120.0).clip(true))
                 .column(Column::initial(110.0).at_least(60.0).clip(true));
             if dates {
                 table = table.column(Column::initial(145.0).at_least(120.0)).column(Column::initial(145.0).at_least(120.0));
@@ -926,9 +885,7 @@ impl Finder {
                         ui.label("★");
                     });
                     sortable(&mut header, COLUMNS[0].0, COLUMNS[0].1);
-                    if !compact {
-                        sortable(&mut header, COLUMNS[1].0, COLUMNS[1].1);
-                    }
+                    sortable(&mut header, COLUMNS[1].0, COLUMNS[1].1);
                     header.col(|ui| {
                         ui.label("Tags");
                     });
@@ -937,7 +894,9 @@ impl Finder {
                         sortable(&mut header, COLUMNS[3].0, COLUMNS[3].1);
                     }
                 })
-                .body(|body| {
+                .body(|mut body| {
+                    let painter = body.ui_mut().painter().clone();
+                    let half_gap = body.ui_mut().spacing().item_spacing * 0.5;
                     body.rows(row_height, visible.len(), |mut row| {
                         let index = visible[row.index()];
                         let item = &self.results[index];
@@ -947,42 +906,39 @@ impl Finder {
                         let text = |ui: &mut egui::Ui, text: String| {
                             ui.add(egui::Label::new(text).selectable(false).truncate());
                         };
-                        let mut clip = egui::Rect::NOTHING;
+                        let mut cells = egui::Rect::NOTHING;
                         row.col(|ui| {
-                            clip = ui.clip_rect();
+                            cells = ui.max_rect();
                             let star = egui::RichText::new(if favorite { "★" } else { "☆" });
-                            let star = if themed && favorite { star.color(egui::Color32::from_rgb(255, 204, 107)) } else { star };
+                            let star = if themed && favorite { star.color(ui.visuals().selection.stroke.color) } else { star };
                             if ui.add(egui::Button::new(star).frame(false)).on_hover_text("Favorite (S)").clicked() {
                                 action = Some(Action::ToggleFavorite(index));
                             }
                         });
                         row.col(|ui| text(ui, item.name.clone()));
-                        if !compact {
-                            row.col(|ui| text(ui, item.path.display().to_string()));
-                        }
-                        row.col(|ui| text(ui, self.tags(index).join(", ")));
+                        row.col(|ui| text(ui, item.path.display().to_string()));
+                        row.col(|ui| {
+                            cells = cells.union(ui.max_rect());
+                            text(ui, self.tags(index).join(", "));
+                        });
                         if dates {
                             row.col(|ui| text(ui, format_time(item.modified)));
-                            row.col(|ui| text(ui, format_time(item.created)));
+                            row.col(|ui| {
+                                cells = cells.union(ui.max_rect());
+                                text(ui, format_time(item.created));
+                            });
                         }
                         let response = row.response();
                         if themed {
-                            let r = response.rect;
-                            let mut bounds = r;
-                            bounds.min.y = clip.min.y;
-                            bounds.max.y = clip.max.y;
-                            let p = response.ctx.layer_painter(response.layer_id).with_clip_rect(bounds);
+                            // Match egui_extras' gapless cell fill, clipped to the scrolling body.
+                            let r = cells.expand2(half_gap);
                             let visuals = &response.ctx.style().visuals;
                             if self.picked.contains(&index) {
-                                let accent = visuals.selection.stroke.color;
-                                for (width, strength) in [(5.0, 0.22), (1.5, 1.0)] {
-                                    p.rect_stroke(r, 0.0, egui::Stroke::new(width, accent.gamma_multiply(strength)), egui::StrokeKind::Inside);
-                                }
+                                painter.rect_stroke(r, 0.0, visuals.selection.stroke, egui::StrokeKind::Inside);
                             } else {
-                                p.line_segment([r.left_bottom(), r.right_bottom()], visuals.widgets.noninteractive.bg_stroke);
+                                painter.line_segment([r.left_bottom(), r.right_bottom()], visuals.widgets.noninteractive.bg_stroke);
                             }
                         }
-                        let response = if compact { response.on_hover_text(item.path.display().to_string()) } else { response };
                         // Right clicking inside a selection keeps all of it.
                         let mut clicked = response.clicked() || response.secondary_clicked() && !self.picked.contains(&index);
                         if response.double_clicked() {

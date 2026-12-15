@@ -14,6 +14,15 @@ pub fn install_fonts(ctx: &egui::Context) {
             family.insert(0, "re4".into());
         }
     }
+    let mut original = family.clone();
+    if let Some(dir) = std::env::var_os("WINDIR") {
+        let path = std::path::PathBuf::from(dir).join("Fonts");
+        if let Ok(data) = std::fs::read(path.join("courbi.ttf")).or_else(|_| std::fs::read(path.join("georgiaz.ttf"))) {
+            fonts.font_data.insert("original".into(), egui::FontData::from_owned(data).into());
+            original.insert(0, "original".into());
+        }
+    }
+    fonts.families.insert(egui::FontFamily::Name("original".into()), original);
     fonts.families.insert(egui::FontFamily::Name("re4".into()), family);
     ctx.set_fonts(fonts);
 }
@@ -26,7 +35,15 @@ pub fn backdrop(ctx: &egui::Context, game: Re4, cached: &mut Option<(Re4, egui::
         };
         let image = image::load_from_memory(bytes).expect("embedded backdrop").into_rgba8();
         let size = [image.width() as usize, image.height() as usize];
-        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+        let mut pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+        if game == Re4::Original {
+            // Keep a little of the case's patina under the neutral steel palette.
+            for pixel in &mut pixels.pixels {
+                let gray = (u16::from(pixel.r()) + u16::from(pixel.g()) * 2 + u16::from(pixel.b())) / 4;
+                let tint = |c: u8| ((gray * 3 + u16::from(c)) / 4) as u8;
+                *pixel = Color32::from_rgb(tint(pixel.r()), tint(pixel.g()), tint(pixel.b()));
+            }
+        }
         *cached = Some((game, ctx.load_texture("backdrop", pixels, egui::TextureOptions::LINEAR)));
     }
     let (_, texture) = cached.as_ref().unwrap();
@@ -46,16 +63,16 @@ pub fn lod_gauge(ui: &Ui, rect: Rect, lod: usize, count: usize) {
     }
     let p = ui.painter();
     let center = rect.right_bottom() - Vec2::new(48.0, 60.0);
-    let brass = Color32::from_rgb(181, 151, 108);
+    let brass = Color32::from_rgb(139, 132, 111);
     p.circle(center, 38.0, Color32::from_black_alpha(215), Stroke::new(2.0, brass));
     p.circle_stroke(center, 25.0, Stroke::new(1.0, brass));
     for i in 0..24 {
         let dir = Vec2::angled((i as f32 - 6.0) * std::f32::consts::TAU / 24.0);
         let lit = i * count.max(1) < 24 * count.saturating_sub(lod);
-        let color = if lit { Color32::from_rgb(124, 199, 61) } else { Color32::from_gray(57) };
+        let color = if lit { Color32::from_rgb(78, 151, 102) } else { Color32::from_gray(57) };
         p.line_segment([center + dir * 27.0, center + dir * 35.0], Stroke::new(6.0, color));
     }
-    p.text(center, egui::Align2::CENTER_CENTER, format!("LOD {lod}"), egui::FontId::proportional(13.0), Color32::from_rgb(248, 230, 196));
+    p.text(center, egui::Align2::CENTER_CENTER, format!("LOD {lod}"), egui::FontId::proportional(13.0), Color32::from_rgb(156, 213, 203));
 }
 
 fn flag() -> egui::Id {
