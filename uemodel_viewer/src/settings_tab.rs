@@ -20,6 +20,8 @@ pub struct SettingsTab {
     unsaved: bool,
     /// `Some` while the "install the Blender add-on" window is open.
     blender: Option<BlenderDialog>,
+    /// The "add a game" form, open while `Some`: the name and the mesh number being typed.
+    new_game: Option<(String, String)>,
 }
 
 struct BlenderDialog {
@@ -109,6 +111,7 @@ impl SettingsTab {
 
         section(ui, "Appearance", |ui| self.appearance(ui));
         section(ui, "Bone names for mirroring", |ui| self.bone_naming(ui));
+        section(ui, "RE Engine games", |ui| self.re_games(ui));
         section(ui, "Blender add-on", |ui| self.blender_addon(ui));
         section(ui, "Open model files with this app", |ui| self.associations(ui));
 
@@ -188,6 +191,88 @@ impl SettingsTab {
         if self.unsaved && !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.focused().is_none()) {
             self.unsaved = false;
             self.save();
+        }
+    }
+
+    fn re_games(&mut self, ui: &mut egui::Ui) {
+        note(ui, "RE Engine meshes (.mesh.NUMBER) can be listed in the Files tab. Each game uses its own number, so list the games you extract. Only characters are shown by default; stages, props and weapons are hidden.");
+        if ui
+            .checkbox(&mut self.settings.re_engine.show_in_files, "Show RE Engine meshes in the Files tab")
+            .on_hover_text("Off at first so the list is not flooded. Turning it on adds an RE Engine menu to the Files tab.")
+            .changed()
+        {
+            self.save();
+        }
+
+        let mut remove = None;
+        egui::Grid::new("re_games").num_columns(3).spacing([16.0, 6.0]).show(ui, |ui| {
+            for (i, game) in self.settings.re_engine.games.iter().enumerate() {
+                ui.strong(&game.name);
+                note(ui, &format!(".mesh.{}", game.mesh));
+                if ui.small_button("Remove").on_hover_text("Stop looking for this game").clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = remove {
+            self.settings.re_engine.games.remove(i);
+            self.save();
+        }
+        if self.settings.re_engine.games.is_empty() {
+            note(ui, "No games. Add one, or reset to the default list.");
+        }
+
+        let mut add = None;
+        let mut close = false;
+        ui.horizontal(|ui| {
+            if ui.button("+ Add game").clicked() && self.new_game.is_none() {
+                self.new_game = Some((String::new(), String::new()));
+            }
+            if ui.button("Reset to default games").clicked() {
+                self.settings.re_engine.games = crate::regames::default_games();
+                self.save();
+            }
+        });
+        if let Some((name, number)) = &mut self.new_game {
+            egui::Grid::new("new_re_game").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(name).hint_text("RE4").margin(egui::vec2(6.0, 4.0)));
+                ui.end_row();
+                ui.label("Mesh number");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(number).hint_text("221108797").margin(egui::vec2(6.0, 4.0)));
+                    if ui.button("From a .mesh file…").on_hover_text("Reads the number from the file's name, such as body.mesh.221108797").clicked() {
+                        let file = rfd::FileDialog::new().set_title("Pick a .mesh file of the game").pick_file();
+                        let picked = file.as_ref().and_then(|f| f.file_name()).and_then(|n| crate::regames::parse_number(&n.to_string_lossy()));
+                        match picked {
+                            Some(n) => *number = n.to_string(),
+                            None if file.is_some() => self.message = Some(Err("That file's name does not end in .mesh.NUMBER.".to_owned())),
+                            None => {}
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Add").clicked() {
+                    add = Some((name.clone(), number.clone()));
+                }
+                close = ui.button("Cancel").clicked();
+            });
+        }
+        if let Some((name, number)) = add {
+            match crate::regames::check_new(&self.settings.re_engine.games, &name, &number) {
+                Ok(game) => {
+                    self.settings.re_engine.games.push(game);
+                    self.save();
+                    close = true;
+                }
+                Err(e) => self.message = Some(Err(e)),
+            }
+        }
+        if close {
+            self.new_game = None;
         }
     }
 

@@ -13,6 +13,7 @@ mod finder;
 mod library;
 mod pak;
 mod psk;
+mod regames;
 mod settings;
 mod settings_tab;
 mod session;
@@ -1008,6 +1009,7 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             self.open(&dropped);
         }
+        self.finder.configure_re(&self.settings.settings.re_engine);
         self.finder.poll(ctx);
         self.picker_window(ctx);
         if let Some(result) = self.blender.as_ref().and_then(|r| r.try_recv().ok()) {

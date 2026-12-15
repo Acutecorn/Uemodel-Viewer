@@ -75,6 +75,23 @@ Textures: BC1, BC2, BC3, BC4, BC5, BC6H and BC7, plus the common uncompressed fo
 (RGBA8, BGRA8, BGRX8, R8G8, R8, R16, R32F, RGBA16F, R10G10B10A2). Newer games' GDeflate
 compressed textures (versions `241106027`, `250813143`, `251111100`) are supported.
 
+#### Listing RE Engine meshes in the Files tab
+
+Every game uses its own number after `.mesh.`, and the extractions of different games are not
+in one folder, so the Files tab only looks for the games you list.
+
+1. In **Settings > RE Engine games**, tick **Show RE Engine meshes in the Files tab**. It is off at first
+   so the list is not flooded, and the app remembers your choice.
+2. The list starts with RE2, RE3, DMC5, RE4 (remake), RE8 and RE9. Use **+ Add game** for others: type a name and
+   the number after `.mesh.`, or press **From a .mesh file…** to read it from a file's name. **Remove** drops a game.
+3. In the Files tab an **RE Engine** menu appears next to **Format**. It lists the games found in the scanned folder, and
+   the files show as `ch05_1000_Body.mesh.RE8` instead of `.mesh.2101050001`. Search matches the game name too.
+   **Format > RE Engine only** hides the other model files.
+4. **Characters only** (on by default) hides stages, props, weapons and items. A mesh counts as a character when
+   it is under `character/ch/`, `character/player/` or `character/bow/`, or is named like `pl2000`, `em0000` or
+   `ch05_1000`. These rules follow the folders in the community "Ultimate file list" threads
+   (see Credits). Untick it if a mesh you want is missing.
+
 Limits:
 - Only the first LOD group of a mesh is read.
 - Only the first image and top mip of a texture are decoded; cubemaps and texture arrays are not assembled.
@@ -198,6 +215,9 @@ or `Textures/` next to the JSON, one level above it, or next to the model.
   Noesis plugin [fmt_RE_MESH](https://github.com/alphazolam/fmt_RE_MESH-Noesis-Plugin) by
   alphaZomega, and for the newer games (RE4, RE9, MH Wilds, Pragmata, etc.) its fork by
   [AzurieWolf](https://github.com/AzurieWolf/fmt_RE_MESH-Noesis-Plugin-AzurieWolf).
+- The "Ultimate file list" threads on [Resident Evil Modding](https://residentevilmodding.boards.net)
+  (RE2, RE3, RE4R, RE8, RE9 and RE:Verse), whose folder and naming conventions the **Characters only**
+  filter follows. Thanks to their contributors.
 - [gdeflate](https://crates.io/crates/gdeflate) (bindings to the libdeflate GDeflate code), used for the
   newer RE Engine textures. It needs a C compiler to build.
 - [bcdec_rs](https://crates.io/crates/bcdec_rs), the BC1 to BC7 block decoders.

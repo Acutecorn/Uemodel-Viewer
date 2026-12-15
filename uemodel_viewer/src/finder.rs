@@ -4,6 +4,7 @@ use crate::theme;
 use crate::{
     console,
     library::{self, Library},
+    regames::{self, ReSettings},
     settings,
 };
 
@@ -37,6 +38,10 @@ struct FoundFile {
     searched: String,
     /// The folder of the root it is in. Empty for files straight in the root.
     top: String,
+    /// The RE Engine game, for `.mesh.NUMBER` files.
+    game: Option<String>,
+    /// Whether an RE Engine mesh is a character and not a prop, weapon or stage.
+    character: bool,
 }
 
 /// Which file types the list shows.
@@ -45,10 +50,12 @@ enum Format {
     UeModel,
     Pskx,
     Both,
+    /// Hides these model files and keeps the RE Engine meshes. Only offered while those are shown.
+    ReEngine,
 }
 
 impl Format {
-    const ALL: [Format; 3] = [Self::UeModel, Self::Pskx, Self::Both];
+    const ALL: [Format; 4] = [Self::UeModel, Self::Pskx, Self::Both, Self::ReEngine];
 
     /// The name kept in the session file.
     fn key(self) -> &'static str {
@@ -56,6 +63,7 @@ impl Format {
             Self::UeModel => "uemodel",
             Self::Pskx => "pskx",
             Self::Both => "both",
+            Self::ReEngine => "reengine",
         }
     }
 
@@ -64,6 +72,7 @@ impl Format {
             Self::UeModel => ".uemodel",
             Self::Pskx => ".pskx / .psk",
             Self::Both => "Both",
+            Self::ReEngine => "RE Engine only",
         }
     }
 
@@ -75,6 +84,7 @@ impl Format {
             Self::UeModel => uemodel,
             Self::Pskx => psk,
             Self::Both => uemodel || psk,
+            Self::ReEngine => false,
         }
     }
 }
@@ -126,6 +136,13 @@ pub struct Finder {
     results: Vec<FoundFile>,
     sorted_indices: Vec<usize>,
     format: Format,
+    /// The RE Engine games to look for, and whether to list them.
+    re: ReSettings,
+    /// `None` shows every game.
+    game_filter: Option<String>,
+    characters_only: bool,
+    /// The games that have meshes in the results.
+    found_games: BTreeSet<String>,
     sort_column: SortColumn,
     sort_ascending: bool,
     /// The row the keyboard is on, which is also the one previewed.
@@ -163,6 +180,10 @@ impl Default for Finder {
             results: Vec::new(),
             sorted_indices: Vec::new(),
             format: Format::UeModel,
+            re: ReSettings::default(),
+            game_filter: None,
+            characters_only: true,
+            found_games: BTreeSet::new(),
             sort_column: SortColumn::Name,
             sort_ascending: true,
             selected: None,
@@ -204,6 +225,25 @@ impl Finder {
         self.hidden_folders = hidden.iter().cloned().collect();
     }
 
+    /// Called every frame with the settings. A change rescans, since what is
+    /// found depends on the games.
+    pub fn configure_re(&mut self, re: &ReSettings) {
+        if self.re == *re {
+            return;
+        }
+        let games_changed = self.re.games != re.games || self.re.show_in_files != re.show_in_files;
+        self.re = re.clone();
+        if !re.show_in_files {
+            self.game_filter = None;
+            if self.format == Format::ReEngine {
+                self.format = Format::UeModel;
+            }
+        }
+        if games_changed && self.root.is_some() {
+            self.pending_scan = true;
+        }
+    }
+
     fn choose_root(&mut self) {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
             self.scan(path);
@@ -226,11 +266,13 @@ impl Finder {
         self.pending_preview = None;
         self.scanned_count = 0;
         self.status = "Scanning…".to_owned();
+        self.found_games.clear();
         self.folders = subfolders(&root);
         self.hidden_folders.retain(|h| self.folders.contains(h));
 
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
+        let games = if self.re.show_in_files { self.re.games.clone() } else { Vec::new() };
 
         thread::spawn(move || {
             let mut scanned = 0usize;
@@ -244,16 +286,32 @@ impl Finder {
                 };
                 scanned += 1;
                 let path = entry.path();
-                if entry.file_type().is_file() && Format::Both.matches(path) {
+                let is_file = entry.file_type().is_file();
+                let file_name = if is_file { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { String::new() };
+                let re_mesh = regames::parse_mesh_name(&file_name)
+                    .and_then(|(stem, number)| games.iter().find(|g| g.mesh == number).map(|g| (stem.to_owned(), g.name.clone())));
+                if is_file && (re_mesh.is_some() || Format::Both.matches(path)) {
                     let metadata = fs::metadata(path).ok();
+                    let character = re_mesh.as_ref().is_some_and(|(stem, _)| regames::is_character(path, stem));
+                    let mut searched = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().to_lowercase();
+                    let (name, game) = match re_mesh {
+                        Some((stem, game)) => {
+                            searched.push(' ');
+                            searched.push_str(&game.to_lowercase());
+                            (regames::display_name(&stem, &game), Some(game))
+                        }
+                        None => (file_name, None),
+                    };
                     let found = FoundFile {
-                        name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                        name,
+                        game,
+                        character,
                         path: path.to_path_buf(),
                         modified: metadata.as_ref().and_then(|m| m.modified().ok()),
                         created: metadata.as_ref().and_then(|m| m.created().ok()),
                         key: library::key(path),
                         top: top_folder(&root, path),
-                        searched: path.strip_prefix(&root).unwrap_or(path).to_string_lossy().to_lowercase(),
+                        searched,
                     };
                     if tx.send(ScanMessage::Found(found)).is_err() {
                         return;
@@ -276,6 +334,9 @@ impl Finder {
                 Ok(ScanMessage::Progress(count)) => self.scanned_count = count,
                 Ok(ScanMessage::Warning(message)) => console::warn(message),
                 Ok(ScanMessage::Found(item)) => {
+                    if let Some(game) = item.game.as_ref().filter(|g| !self.found_games.contains(*g)) {
+                        self.found_games.insert(game.clone());
+                    }
                     self.sorted_indices.push(self.results.len());
                     self.results.push(item);
                 }
@@ -330,7 +391,13 @@ impl Finder {
             .copied()
             .filter(|&i| {
                 let item = &self.results[i];
-                self.format.matches(&item.path)
+                let listed = match &item.game {
+                    Some(game) => {
+                        self.game_filter.as_ref().is_none_or(|wanted| wanted == game) && (!self.characters_only || item.character)
+                    }
+                    None => self.format.matches(&item.path),
+                };
+                listed
                     && !self.hidden_folders.contains(&item.top)
                     && (!self.favorites_only || self.is_favorite(i))
                     && self.tag_filter.as_ref().is_none_or(|tag| self.tags(i).contains(tag))
@@ -557,10 +624,22 @@ impl Finder {
                 ui.separator();
                 ui.label("Format:");
                 egui::ComboBox::from_id_salt("format").selected_text(self.format.label()).show_ui(ui, |ui| {
-                    for format in Format::ALL {
+                    for format in Format::ALL.into_iter().filter(|f| *f != Format::ReEngine || self.re.show_in_files) {
                         ui.selectable_value(&mut self.format, format, format.label());
                     }
                 });
+                if self.re.show_in_files {
+                    ui.label("RE Engine:");
+                    let selected = self.game_filter.clone().unwrap_or_else(|| "All games".to_owned());
+                    egui::ComboBox::from_id_salt("re_game").selected_text(selected).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.game_filter, None, "All games");
+                        for game in &self.found_games {
+                            ui.selectable_value(&mut self.game_filter, Some(game.clone()), game);
+                        }
+                    });
+                    ui.checkbox(&mut self.characters_only, "Characters only")
+                        .on_hover_text("Hide stages, props, weapons and items. Characters are recognized by the folders and names RE Engine games use.");
+                }
                 if ui.checkbox(&mut self.preview, "Preview").changed() {
                     let selected = self.selected_path().filter(|_| self.preview);
                     self.pending_preview = selected.map(|p| (p, Instant::now()));
@@ -907,6 +986,64 @@ fn format_time(time: Option<SystemTime>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scan_and_wait(finder: &mut Finder, root: &std::path::Path) {
+        let ctx = egui::Context::default();
+        finder.scan(root.to_path_buf());
+        while finder.receiver.is_some() {
+            finder.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn re_meshes_are_listed_by_game_and_only_when_switched_on() {
+        let root = std::env::temp_dir().join(format!("uemodel_finder_re_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let leon = root.join("natives/STM/_Chainsaw/Character/ch/cha0/cha000/00");
+        let gun = root.join("natives/STM/_Chainsaw/Character/wp/wp58");
+        let jill = root.join("natives/stm/escape/character/player/pl2000");
+        for dir in [&leon, &gun, &jill] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            leon.join("cha000_00.mesh.221108797"),
+            gun.join("wp5826.mesh.221108797"),
+            jill.join("pl2000.mesh.1902042334"),
+            jill.join("other.mesh.1"),
+            root.join("a.uemodel"),
+        ] {
+            fs::write(file, b"x").unwrap();
+        }
+
+        // Off by default: only the .uemodel is found.
+        let mut finder = Finder::default();
+        scan_and_wait(&mut finder, &root);
+        assert_eq!(finder.visible().len(), 1);
+
+        let mut settings = ReSettings { show_in_files: true, ..ReSettings::default() };
+        finder.configure_re(&settings);
+        assert!(finder.pending_scan);
+        scan_and_wait(&mut finder, &root);
+        let names = |f: &Finder| -> Vec<String> { f.visible().into_iter().map(|i| f.results[i].name.clone()).collect() };
+        // Characters only: the weapon and the unknown number are left out.
+        assert_eq!(names(&finder), ["a.uemodel", "cha000_00.mesh.RE4", "pl2000.mesh.RE3"]);
+        assert_eq!(finder.found_games.iter().cloned().collect::<Vec<_>>(), ["RE3", "RE4"]);
+
+        finder.characters_only = false;
+        assert_eq!(finder.visible().len(), 4);
+        finder.characters_only = true;
+        finder.game_filter = Some("RE3".to_owned());
+        assert_eq!(names(&finder), ["a.uemodel", "pl2000.mesh.RE3"]);
+        finder.format = Format::ReEngine;
+        assert_eq!(names(&finder), ["pl2000.mesh.RE3"]);
+
+        // Turning it off again drops the game filter and the RE-only format.
+        settings.show_in_files = false;
+        finder.configure_re(&settings);
+        assert!(finder.game_filter.is_none() && finder.format == Format::UeModel);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn the_top_folder_is_the_first_one_below_the_root() {

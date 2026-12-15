@@ -15,6 +15,7 @@ pub struct Settings {
     pub default_folder: Option<PathBuf>,
     pub appearance: Appearance,
     pub bones: crate::bonenames::BoneNaming,
+    pub re_engine: crate::regames::ReSettings,
 }
 
 /// `%APPDATA%` on Windows, `~/.config` elsewhere.
