@@ -5,6 +5,7 @@ mod appearance;
 mod assets;
 mod associate;
 mod bonenames;
+mod classic;
 mod bridge;
 mod console;
 mod finder;
