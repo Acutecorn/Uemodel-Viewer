@@ -282,16 +282,30 @@ impl Finder {
 
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
-        // The second part is true for an RE Engine folder.
+        // The chosen folder accepts every enabled format. Settings add mesh-only roots.
+        let show_re = self.re.show_in_files;
         let mut jobs: Vec<(PathBuf, bool)> = root.into_iter().map(|r| (r, false)).collect();
-        if self.re.show_in_files {
+        if show_re {
             jobs.extend(self.re.folders.iter().cloned().map(|f| (f, true)));
         }
 
         thread::spawn(move || {
             let mut scanned = 0usize;
-            for (root, re_folder) in &jobs {
-                for entry in WalkDir::new(root).follow_links(false) {
+            // Scan the chosen root first so overlapping folders keep its subfolder filters.
+            let mut scanned_roots = Vec::<PathBuf>::new();
+            for (root, mesh_only) in &jobs {
+                let absolute = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                if scanned_roots.iter().any(|previous| absolute.starts_with(previous)) {
+                    continue;
+                }
+                let entries = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
+                    if scanned_roots.is_empty() || !entry.file_type().is_dir() {
+                        return true;
+                    }
+                    let dir = absolute.join(entry.path().strip_prefix(root).unwrap_or(entry.path()));
+                    !scanned_roots.contains(&dir)
+                });
+                for entry in entries {
                     let entry = match entry {
                         Ok(entry) => entry,
                         Err(e) => {
@@ -304,8 +318,8 @@ impl Finder {
                     if entry.file_type().is_file() {
                         let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         // (stem, mesh number) of an RE Engine mesh; the first bytes tell a real mesh from a file that is just named like one.
-                        let re_mesh = re_folder.then(|| regames::parse_mesh_name(&file_name)).flatten().filter(|_| is_re_mesh(path));
-                        if re_mesh.is_some() || (!re_folder && Format::Both.matches(path)) {
+                        let re_mesh = show_re.then(|| regames::parse_mesh_name(&file_name)).flatten().filter(|_| is_re_mesh(path));
+                        if re_mesh.is_some() || (!mesh_only && Format::Both.matches(path)) {
                             let metadata = fs::metadata(path).ok();
                             let mut searched = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_lowercase();
                             let (name, game, character) = match re_mesh {
@@ -325,8 +339,7 @@ impl Finder {
                                 modified: metadata.as_ref().and_then(|m| m.modified().ok()),
                                 created: metadata.as_ref().and_then(|m| m.created().ok()),
                                 key: library::key(path),
-                                // RE Engine files are not in a folder of the root.
-                                top: if *re_folder { String::new() } else { top_folder(root, path) },
+                                top: if *mesh_only { String::new() } else { top_folder(root, path) },
                                 searched,
                             };
                             if tx.send(ScanMessage::Found(found)).is_err() {
@@ -338,6 +351,7 @@ impl Finder {
                         return;
                     }
                 }
+                scanned_roots.push(absolute);
             }
             let _ = tx.send(ScanMessage::Progress(scanned));
             let _ = tx.send(ScanMessage::Finished);
@@ -1231,7 +1245,50 @@ mod tests {
     }
 
     #[test]
-    fn re_meshes_come_from_their_own_folders_and_are_named_by_game() {
+    fn chosen_folder_scans_all_formats_and_deduplicates_overlapping_re_folders() {
+        let root = std::env::temp_dir().join(format!("uemodel_mixed_{}", std::process::id()));
+        let nested = root.join("parts");
+        fs::create_dir_all(&nested).unwrap();
+        for file in ["a.UEModel", "b.PSK", "c.pskx", "pl0010.MESH.32", "pl0020.mesh.bad"] {
+            fs::write(nested.join(file), b"MESH....").unwrap();
+        }
+        fs::write(nested.join("pl0030.mesh.32"), b"fake").unwrap();
+        let mut finder = Finder::default();
+        scan_and_wait(&mut finder, &root);
+        finder.format = Format::Both;
+        assert_eq!(finder.visible().len(), 3);
+        assert_eq!(finder.results.len(), 3);
+
+        for folders in [vec![], vec![nested.clone(), root.clone()]] {
+            finder.configure_re(&ReSettings { show_in_files: true, folders });
+            scan_and_wait(&mut finder, &root);
+            finder.format = Format::ReEngine;
+            let visible = finder.visible();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(finder.results[visible[0]].top, "parts");
+            finder.hidden_folders.insert("parts".into());
+            assert!(finder.visible().is_empty());
+            finder.hidden_folders.clear();
+            finder.format = Format::UeModel;
+            assert_eq!(finder.visible().len(), 1);
+            finder.format = Format::Pskx;
+            assert_eq!(finder.visible().len(), 2);
+            assert_eq!(finder.results.len(), 4);
+        }
+        // A configured parent must not duplicate the chosen subfolder or add Unreal files.
+        fs::write(root.join("outside.psk"), b"x").unwrap();
+        fs::write(root.join("outside.uemodel"), b"x").unwrap();
+        fs::write(root.join("em0001.mesh.32"), b"MESH....").unwrap();
+        finder.configure_re(&ReSettings { show_in_files: true, folders: vec![root.clone()] });
+        scan_and_wait(&mut finder, &nested);
+        assert_eq!(finder.results.len(), 5);
+        finder.format = Format::ReEngine;
+        assert_eq!(finder.visible().len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn re_meshes_from_chosen_and_configured_folders_are_named_by_game() {
         let base = std::env::temp_dir().join(format!("uemodel_finder_re_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let (root, re4, re3) = (base.join("fmodel"), base.join("re4"), base.join("re3"));
@@ -1243,7 +1300,7 @@ mod tests {
         }
         let mesh = b"MESH....";
         fs::write(root.join("a.uemodel"), b"x").unwrap();
-        // In the FModel root an RE mesh is not looked for.
+        // Non-character meshes in the chosen folder still respect the character filter.
         fs::write(root.join("stray.mesh.221108797"), mesh).unwrap();
         fs::write(leon.join("cha000_00.mesh.221108797"), mesh).unwrap();
         fs::write(gun.join("wp5826.mesh.221108797"), mesh).unwrap();
@@ -1272,7 +1329,7 @@ mod tests {
         assert_eq!(finder.found_games.iter().cloned().collect::<Vec<_>>(), ["RE3", "RE4", "Unknown"]);
 
         finder.characters_only = false;
-        assert_eq!(finder.visible().len(), 4);
+        assert_eq!(finder.visible().len(), 5);
         finder.characters_only = true;
         finder.game_filter = Some("RE3".to_owned());
         assert_eq!(names(&finder), ["pl2000.mesh.RE3"]);

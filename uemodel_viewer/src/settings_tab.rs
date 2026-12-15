@@ -254,7 +254,7 @@ impl SettingsTab {
     }
 
     fn re_games(&mut self, ui: &mut egui::Ui) {
-        note(ui, "Folders with extracted RE Engine files (RE2, RE3, RE4, RE8, RE9…). The Files tab lists the .mesh.NUMBER files in them, and the game is read from the number. Only characters are shown by default; stages, props and weapons are hidden.");
+        note(ui, "When enabled, the Files tab scans the folder you choose for .mesh.NUMBER files. Add extra folders here to include them in every mesh scan. Turn off Characters only to see all meshes.");
         if ui
             .checkbox(&mut self.settings.re_engine.show_in_files, "Show RE Engine meshes in the Files tab")
             .on_hover_text("Off at first so the list is not flooded. Turning it on adds an RE Engine menu to the Files tab.")

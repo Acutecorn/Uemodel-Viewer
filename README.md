@@ -102,18 +102,9 @@ compressed textures (versions `241106027`, `250813143`, `251111100`) are support
 
 #### Listing RE Engine meshes in the Files tab
 
-Every game uses its own number after `.mesh.`, and the extractions of different games are not
-in one folder, so you tell the app where they are.
-
-1. In **Settings > RE Engine games**, press **+ Add folder…** for each folder you extracted RE Engine
-   files to (the one that holds `natives`). **Remove** takes a folder out.
-2. Tick **Show RE Engine meshes in the Files tab**. It is off at first so the list is not flooded, and the
-   app remembers your choice.
-3. In the Files tab an **RE Engine** menu appears next to **Format**. It lists the games found in those folders,
-   read from the `.mesh.NUMBER` of each file (RE2, RE3, DMC5, RE4, RE8 and RE9 are recognized. Any other
-   number is listed as Unknown). The files show as `ch05_1000_Body.mesh.RE8` instead of
-   `.mesh.2101050001`, and search matches the game name too. **Format > .mesh** hides the other model files.
-   Only files that really start like an RE Engine mesh are listed.
+1. Enable **Settings > RE Engine games > Show RE Engine meshes in the Files tab**.
+2. In **Files**, click **Choose folder…** and select **.mesh** under **Format**. The viewer searches the selected folder and its subfolders. Use the **RE Engine** menu to filter by game. The list displays recognized mesh numbers as game names, such as `ch05_1000_Body.mesh.RE8`. You can search by game name, too. Unrecognized numbers appear under **Unknown**.
+3. Optionally, use **+ Add folder…** in **Settings > RE Engine games** to include extra mesh folders in every scan. Overlapping folders are scanned once. The Unreal and ActorX formats use only the folder selected in **Files**.
 4. **Characters only** (on by default) hides stages, props, weapons and items. A mesh counts as a character when
    it is under `character/ch/`, `character/player/` or `character/bow/`, or is named like `pl2000`, `em0000` or
    `ch05_1000`. These rules follow the folders in the community "Ultimate file list" threads
