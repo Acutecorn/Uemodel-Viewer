@@ -84,7 +84,7 @@ pub struct Tex {
 pub fn read_tex(d: &[u8]) -> Result<Tex> {
     ensure!(d.starts_with(b"TEX\0"), "not a TEX file");
     let version = u32_at(d, 4)?;
-    let (width, height) = (u16_at(d, 8)?, u16_at(d, 10)?);
+    let (mut width, height) = (u16_at(d, 8)?, u16_at(d, 10)?);
     let version = match version {
         190_820_018 => 10,
         143_221_013 => 36,
@@ -98,33 +98,106 @@ pub fn read_tex(d: &[u8]) -> Result<Tex> {
     ensure!(images > 0 && mips > 0, "the texture has no images");
     let format = u32_at(d, 16)?;
     let table = 0x20 + extra;
-    let (offset, pitch, size) = (u64_at(d, table)?, u32_at(d, table + 8)?, u32_at(d, table + 12)?);
-    let data = d.get(offset..offset.checked_add(size).ok_or_else(|| anyhow!("bad offset"))?).ok_or_else(|| anyhow!("the pixel data is not in the file (streamed texture?)"))?;
+    let (mut offset, pitch, mut size) = (u64_at(d, table)?, u32_at(d, table + 8)?, u32_at(d, table + 12)?);
+    // MH Wilds, Resident Evil 9, MHS3 and Pragmata keep every mip as a page of
+    // its own compressed stream, and list its size and position right after
+    // the plain mip table.
+    let gdeflate = matches!(version, 241_106_027 | 250_813_143 | 251_111_100);
+    if gdeflate {
+        let base = table + images * mips * 16;
+        let packed = d.get(base..base + images * mips * 8).ok_or_else(|| anyhow!("the texture is truncated"))?;
+        size = u32::from_le_bytes(packed[..4].try_into()?) as usize;
+        offset = base + images * mips * 8 + u32::from_le_bytes(packed[4..8].try_into()?) as usize;
+    }
+    let mut raw = d.get(offset..offset.checked_add(size).ok_or_else(|| anyhow!("bad offset"))?).ok_or_else(|| anyhow!("the pixel data is not in the file (streamed texture?)"))?;
+    // Those games compress each image with GDeflate, which libdeflate reads.
+    let unpacked;
+    if gdeflate && raw.starts_with(&[4, 0xfb]) {
+        unpacked = decompress_gdeflate(raw)?;
+        raw = unpacked.as_slice();
+    }
+    let data = raw;
     let (name, block) = match format {
-        71 | 72 => ("PF_DXT1", Some(8)),
-        77 | 78 => ("PF_DXT5", Some(16)),
-        80 | 81 => ("PF_BC4", Some(8)),
-        83 | 84 => ("PF_BC5", Some(16)),
-        98 | 99 => ("PF_BC7", Some(16)),
-        28 | 29 => ("PF_R8G8B8A8", None),
-        87 | 88 | 91 | 92 => ("PF_B8G8R8A8", None),
-        61 => ("PF_G8", None),
+        71 | 72 => ("PF_DXT1", (4, 4, 8)),
+        73..=75 => ("PF_BC2", (4, 4, 16)),
+        77 | 78 => ("PF_DXT5", (4, 4, 16)),
+        80 | 81 => ("PF_BC4", (4, 4, 8)),
+        83 | 84 => ("PF_BC5", (4, 4, 16)),
+        94..=96 => ("PF_BC6H", (4, 4, 16)),
+        98 | 99 => ("PF_BC7", (4, 4, 16)),
+        27..=29 => ("PF_R8G8B8A8", (1, 1, 4)),
+        87 | 90 | 91 => ("PF_B8G8R8A8", (1, 1, 4)),
+        88 | 92 | 93 => ("PF_B8G8R8X8", (1, 1, 4)),
+        49 | 50 => ("PF_R8G8", (1, 1, 2)),
+        24 => ("PF_R10G10B10A2", (1, 1, 4)),
+        10 => ("PF_R16G16B16A16_FLOAT", (1, 1, 8)),
+        41 => ("PF_R32_FLOAT", (1, 1, 4)),
+        56 => ("PF_R16", (1, 1, 2)),
+        61 | 62 => ("PF_G8", (1, 1, 1)),
         other => bail!("texture format {other} is not supported"),
     };
-    // Rows can be padded: the pitch says how wide the stored image really is.
-    let stored = match (block, pitch) {
-        (Some(b), p) if p >= b => p / b * 4,
-        (None, p) if p > 0 => p / if name == "PF_G8" { 1 } else { 4 },
-        _ => width,
+    // The header width wins: the newest games pad their row pitch, and older
+    // files can leave the width empty, in which case the pitch knows it.
+    let line = width.div_ceil(block.0) * block.2;
+    if width == 0 {
+        width = (pitch / block.2 * block.0).max(1);
     }
-    .max(width);
-    let wide_rgba = crate::texdec::to_rgba(name, stored, height, data)?;
-    let rgba = if stored == width {
-        wide_rgba
+    let row = width.div_ceil(block.0) * block.2;
+    let rows = height.div_ceil(block.1);
+    let expected = row * rows;
+    // Drop the padding of the rows and of the image as a whole.
+    let tight: Vec<u8> = if pitch == line && data.len() == expected {
+        data.to_vec()
     } else {
-        wide_rgba.chunks(stored * 4).flat_map(|row| row[..width * 4].iter().copied()).collect()
+        ensure!(pitch >= row || pitch == 0, "unexpected row pitch {pitch}");
+        let step = if pitch == 0 { row } else { pitch };
+        data.chunks(step.max(1)).take(rows).flat_map(|r| r.iter().copied().take(row)).collect()
     };
+    let rgba = crate::texdec::to_rgba(name, width, height, &tight)?;
     Ok(Tex { width, height, rgba })
+}
+
+/// The newest games keep each image as a GDeflate tile stream: a header, a
+/// table of tile offsets and then each 64 KiB tile compressed on its own.
+fn decompress_gdeflate(d: &[u8]) -> Result<Vec<u8>> {
+    use gdeflate::sys;
+    ensure!(d.starts_with(&[4, 0xfb]), "not a GDeflate stream");
+    let tile = 64 * 1024;
+    let tiles = u16_at(d, 2)?;
+    let flags = u32_at(d, 4)? as u32;
+    let last = ((flags >> 2) & 0x3ffff) as usize;
+    let base = 8 + tiles * 4;
+    ensure!(tiles > 0 && last <= tile && base <= d.len(), "the compressed texture is truncated");
+    let total = tiles * tile - if last == 0 { 0 } else { tile - last };
+    ensure!(total <= 1 << 28, "unreasonable texture size {total}");
+    let mut pages = Vec::with_capacity(tiles);
+    for i in 0..tiles {
+        let (from, size) = if i + 1 < tiles {
+            let from = if i == 0 { 0 } else { u32_at(d, 8 + i * 4)? };
+            let next = u32_at(d, 8 + (i + 1) * 4)?;
+            ensure!(next >= from, "the compressed texture is truncated");
+            (from, next - from)
+        } else {
+            (if tiles == 1 { 0 } else { u32_at(d, 8 + i * 4)? }, u32_at(d, 8)?)
+        };
+        ensure!(base + from + size <= d.len(), "the compressed texture is truncated");
+        pages.push((base + from, size));
+    }
+    let decoder = unsafe { sys::libdeflate_alloc_gdeflate_decompressor() };
+    ensure!(!decoder.is_null(), "could not start the GDeflate decompressor");
+    let mut out = vec![0u8; total];
+    let mut result = sys::libdeflate_result_LIBDEFLATE_SUCCESS;
+    for (i, (at, size)) in pages.into_iter().enumerate() {
+        let mut page = sys::libdeflate_gdeflate_in_page { data: d[at..].as_ptr().cast(), nbytes: size };
+        let room = if i + 1 == tiles && last != 0 { last } else { tile };
+        result = unsafe { sys::libdeflate_gdeflate_decompress(decoder, &mut page, 1, out[i * tile..].as_mut_ptr().cast(), room, std::ptr::null_mut()) };
+        if result != sys::libdeflate_result_LIBDEFLATE_SUCCESS {
+            break;
+        }
+    }
+    unsafe { sys::libdeflate_free_gdeflate_decompressor(decoder) };
+    ensure!(result == sys::libdeflate_result_LIBDEFLATE_SUCCESS, "the compressed texture is damaged");
+    Ok(out)
 }
 
 /// Find `<rel>.tex.<number>` for a path from an MDF, case-insensitively.
@@ -275,10 +348,16 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
         // By name; when the counts agree, by position.
         let m = mdf.iter().find(|m| m.name.eq_ignore_ascii_case(name)).or_else(|| (mdf.len() == wanted.len()).then(|| &mdf[index]));
         let Some(m) = m else { continue };
-        let pick = |pred: &dyn Fn(&str) -> bool| m.textures.iter().find(|(t, p)| pred(t) && !is_placeholder(p)).map(|(_, p)| p.clone());
-        let albedo = pick(&|t| t.starts_with("Base") && t.ends_with("Map") && !t.contains("Alpha") && !t.contains("Shift")).or_else(|| pick(&|t| t.starts_with("Base") && t.ends_with("Map")));
-        let normal = pick(&|t| t == "NormalRoughnessMap" || t.starts_with("NormalRoughness"));
-        let atos = pick(&|t| t.starts_with("AlphaTranslucent"));
+        // Texture types are the same shape in every game; when a material
+        // names them differently, the file name still ends with the map's
+        // usual tag, like the plugin looks for.
+        let pick = |pred: &dyn Fn(&str, &str) -> bool| m.textures.iter().find(|(t, p)| pred(t, p) && !is_placeholder(p)).map(|(_, p)| p.clone());
+        let named = |p: &str, tag: &str| p.rsplit('/').next().unwrap_or(p).to_lowercase().contains(tag);
+        let albedo = pick(&|t, _| t.starts_with("Base") && t.ends_with("Map") && !t.contains("Alpha") && !t.contains("Shift"))
+            .or_else(|| pick(&|t, _| t.starts_with("Base") && t.ends_with("Map")))
+            .or_else(|| pick(&|_, p| named(p, "_alb")));
+        let normal = pick(&|t, _| t == "NormalRoughnessMap" || t.starts_with("NormalRoughness")).or_else(|| pick(&|_, p| named(p, "_nr")));
+        let atos = pick(&|t, _| t.starts_with("AlphaTranslucent")).or_else(|| pick(&|_, p| named(p, "_atos")));
         if albedo.is_none() && normal.is_none() {
             continue;
         }
@@ -402,6 +481,59 @@ mod tests {
         assert_eq!((t.width, t.height), (4, 4));
         assert_eq!(&t.rgba[..4], &[255, 0, 0, 255]);
         assert!(read_tex(&tex()[..0x31]).is_err());
+    }
+
+    /// Packs `raw` the way the newest games do: a GDeflate tile stream.
+    fn gdeflated(raw: &[u8]) -> Vec<u8> {
+        let tile = 64 * 1024;
+        let mut c = gdeflate::Compressor::new(gdeflate::CompressionLevel::Level1).unwrap();
+        let packed = c.compress(raw, tile).unwrap();
+        let count = packed.tiles.len();
+        let mut blob = vec![0u8; 8 + count * 4];
+        blob[..2].copy_from_slice(&[4, 0xfb]);
+        blob[2..4].copy_from_slice(&(count as u16).to_le_bytes());
+        blob[4..8].copy_from_slice(&(1u32 | ((raw.len() % tile) as u32) << 2).to_le_bytes());
+        let mut end = 0u32;
+        for i in 1..count {
+            end += packed.tiles[i - 1].compressed_size;
+            blob[8 + i * 4..12 + i * 4].copy_from_slice(&end.to_le_bytes());
+        }
+        blob[8..12].copy_from_slice(&packed.tiles[count - 1].compressed_size.to_le_bytes());
+        blob.extend_from_slice(&packed.bytes);
+        blob
+    }
+
+    #[test]
+    fn unpacking_gdeflate_restores_the_image() {
+        let raw: Vec<u8> = (0..150_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(decompress_gdeflate(&gdeflated(&raw)).unwrap(), raw);
+        let mut broken = gdeflated(&raw[..]);
+        broken.truncate(broken.len() - 8);
+        assert!(decompress_gdeflate(&broken).is_err());
+    }
+
+    #[test]
+    fn reads_gdeflate_tex_files() {
+        let (w, h) = (8u16, 8u16);
+        let pixels = [0u8; 64];
+        let block = gdeflated(&pixels);
+        let mut d = vec![0u8; 0x38];
+        d[..4].copy_from_slice(b"TEX\0");
+        d[4..8].copy_from_slice(&250_813_143u32.to_le_bytes());
+        d[8..10].copy_from_slice(&w.to_le_bytes());
+        d[10..12].copy_from_slice(&h.to_le_bytes());
+        d[14] = 1; // one image
+        d[15] = 16; // one mip of 16 bytes of header
+        d[16..20].copy_from_slice(&98u32.to_le_bytes()); // BC7
+        d[0x28..0x30].copy_from_slice(&0u64.to_le_bytes());
+        d[0x30..0x34].copy_from_slice(&32u32.to_le_bytes()); // pitch
+        d[0x34..0x38].copy_from_slice(&64u32.to_le_bytes()); // size
+        d.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&block);
+        let t = read_tex(&d).unwrap();
+        assert_eq!((t.width, t.height), (8, 8));
+        assert_eq!(t.rgba.len(), 64 * 4);
     }
 
     #[test]

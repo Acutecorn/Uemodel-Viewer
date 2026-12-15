@@ -19,6 +19,7 @@ flate2 = "1"
 glam = "0.29"
 ruzstd = "0.7"
 bcdec_rs = "0.2.1"
+gdeflate = "0.4"
 oozextract = "0.5.7"
 
 [build-dependencies]
