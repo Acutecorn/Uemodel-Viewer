@@ -136,7 +136,7 @@ pub struct Finder {
     results: Vec<FoundFile>,
     sorted_indices: Vec<usize>,
     format: Format,
-    /// The RE Engine games to look for, and whether to list them.
+    /// Whether to list RE Engine meshes, and the folders to look for them in.
     re: ReSettings,
     /// `None` shows every game.
     game_filter: Option<String>,
@@ -226,12 +226,11 @@ impl Finder {
     }
 
     /// Called every frame with the settings. A change rescans, since what is
-    /// found depends on the games.
+    /// found depends on the RE Engine folders.
     pub fn configure_re(&mut self, re: &ReSettings) {
         if self.re == *re {
             return;
         }
-        let games_changed = self.re.games != re.games || self.re.show_in_files != re.show_in_files;
         self.re = re.clone();
         if !re.show_in_files {
             self.game_filter = None;
@@ -239,7 +238,7 @@ impl Finder {
                 self.format = Format::UeModel;
             }
         }
-        if games_changed && self.root.is_some() {
+        if self.root.is_some() || re.show_in_files {
             self.pending_scan = true;
         }
     }
@@ -257,8 +256,13 @@ impl Finder {
     }
 
     pub fn scan(&mut self, root: PathBuf) {
-        self.pending_scan = false;
         self.root = Some(root.clone());
+        self.begin_scan(Some(root));
+    }
+
+    /// Scan `root` and, when they are switched on, the RE Engine folders.
+    fn begin_scan(&mut self, root: Option<PathBuf>) {
+        self.pending_scan = false;
         self.results.clear();
         self.sorted_indices.clear();
         self.selected = None;
@@ -267,58 +271,66 @@ impl Finder {
         self.scanned_count = 0;
         self.status = "Scanning…".to_owned();
         self.found_games.clear();
-        self.folders = subfolders(&root);
+        self.folders = root.as_deref().map(subfolders).unwrap_or_default();
         self.hidden_folders.retain(|h| self.folders.contains(h));
 
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
-        let games = if self.re.show_in_files { self.re.games.clone() } else { Vec::new() };
+        // The second part is true for an RE Engine folder.
+        let mut jobs: Vec<(PathBuf, bool)> = root.into_iter().map(|r| (r, false)).collect();
+        if self.re.show_in_files {
+            jobs.extend(self.re.folders.iter().cloned().map(|f| (f, true)));
+        }
 
         thread::spawn(move || {
             let mut scanned = 0usize;
-            for entry in WalkDir::new(&root).follow_links(false) {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) => {
-                        let _ = tx.send(ScanMessage::Warning(format!("Scan: {e}")));
-                        continue;
-                    }
-                };
-                scanned += 1;
-                let path = entry.path();
-                let is_file = entry.file_type().is_file();
-                let file_name = if is_file { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() } else { String::new() };
-                let re_mesh = regames::parse_mesh_name(&file_name)
-                    .and_then(|(stem, number)| games.iter().find(|g| g.mesh == number).map(|g| (stem.to_owned(), g.name.clone())));
-                if is_file && (re_mesh.is_some() || Format::Both.matches(path)) {
-                    let metadata = fs::metadata(path).ok();
-                    let character = re_mesh.as_ref().is_some_and(|(stem, _)| regames::is_character(path, stem));
-                    let mut searched = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().to_lowercase();
-                    let (name, game) = match re_mesh {
-                        Some((stem, game)) => {
-                            searched.push(' ');
-                            searched.push_str(&game.to_lowercase());
-                            (regames::display_name(&stem, &game), Some(game))
+            for (root, re_folder) in &jobs {
+                for entry in WalkDir::new(root).follow_links(false) {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            let _ = tx.send(ScanMessage::Warning(format!("Scan: {e}")));
+                            continue;
                         }
-                        None => (file_name, None),
                     };
-                    let found = FoundFile {
-                        name,
-                        game,
-                        character,
-                        path: path.to_path_buf(),
-                        modified: metadata.as_ref().and_then(|m| m.modified().ok()),
-                        created: metadata.as_ref().and_then(|m| m.created().ok()),
-                        key: library::key(path),
-                        top: top_folder(&root, path),
-                        searched,
-                    };
-                    if tx.send(ScanMessage::Found(found)).is_err() {
+                    scanned += 1;
+                    let path = entry.path();
+                    if entry.file_type().is_file() {
+                        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        // (stem, mesh number) of an RE Engine mesh; the first bytes tell a real mesh from a file that is just named like one.
+                        let re_mesh = re_folder.then(|| regames::parse_mesh_name(&file_name)).flatten().filter(|_| is_re_mesh(path));
+                        if re_mesh.is_some() || (!re_folder && Format::Both.matches(path)) {
+                            let metadata = fs::metadata(path).ok();
+                            let mut searched = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_lowercase();
+                            let (name, game, character) = match re_mesh {
+                                Some((stem, number)) => {
+                                    let game = regames::game_label(number);
+                                    searched.push(' ');
+                                    searched.push_str(&game.to_lowercase());
+                                    (regames::display_name(stem, number), Some(game), regames::is_character(path, stem))
+                                }
+                                None => (file_name, None, false),
+                            };
+                            let found = FoundFile {
+                                name,
+                                game,
+                                character,
+                                path: path.to_path_buf(),
+                                modified: metadata.as_ref().and_then(|m| m.modified().ok()),
+                                created: metadata.as_ref().and_then(|m| m.created().ok()),
+                                key: library::key(path),
+                                // RE Engine files are not in a folder of the root.
+                                top: if *re_folder { String::new() } else { top_folder(root, path) },
+                                searched,
+                            };
+                            if tx.send(ScanMessage::Found(found)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    if scanned % 128 == 0 && tx.send(ScanMessage::Progress(scanned)).is_err() {
                         return;
                     }
-                }
-                if scanned % 128 == 0 && tx.send(ScanMessage::Progress(scanned)).is_err() {
-                    return;
                 }
             }
             let _ = tx.send(ScanMessage::Progress(scanned));
@@ -594,14 +606,14 @@ impl Finder {
     pub fn show(&mut self, ctx: &egui::Context, preview: impl FnOnce(&mut egui::Ui)) -> Option<Request> {
         let mut action = None;
         if self.pending_scan {
-            if let Some(root) = self.root.clone() {
-                if root.is_dir() {
-                    self.scan(root);
-                } else {
+            match self.root.clone() {
+                Some(root) if root.is_dir() => self.scan(root),
+                Some(root) => {
                     self.pending_scan = false;
                     self.status = format!("The default folder was not found: {}", root.display());
                     console::warn(self.status.clone());
                 }
+                None => self.begin_scan(None),
             }
         }
         let search_id = egui::Id::new("finder_search");
@@ -929,6 +941,13 @@ impl Finder {
 }
 
 /// The folders directly inside `root`, by name.
+/// Whether the file starts like an RE Engine mesh.
+fn is_re_mesh(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && crate::remesh::is_mesh(&head)
+}
+
 fn subfolders(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(root)
         .into_iter()
@@ -997,41 +1016,44 @@ mod tests {
     }
 
     #[test]
-    fn re_meshes_are_listed_by_game_and_only_when_switched_on() {
-        let root = std::env::temp_dir().join(format!("uemodel_finder_re_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let leon = root.join("natives/STM/_Chainsaw/Character/ch/cha0/cha000/00");
-        let gun = root.join("natives/STM/_Chainsaw/Character/wp/wp58");
-        let jill = root.join("natives/stm/escape/character/player/pl2000");
-        for dir in [&leon, &gun, &jill] {
+    fn re_meshes_come_from_their_own_folders_and_are_named_by_game() {
+        let base = std::env::temp_dir().join(format!("uemodel_finder_re_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, re4, re3) = (base.join("fmodel"), base.join("re4"), base.join("re3"));
+        let leon = re4.join("natives/STM/_Chainsaw/Character/ch/cha0/cha000/00");
+        let gun = re4.join("natives/STM/_Chainsaw/Character/wp/wp58");
+        let jill = re3.join("natives/stm/escape/character/player/pl2000");
+        for dir in [&root, &leon, &gun, &jill] {
             fs::create_dir_all(dir).unwrap();
         }
-        for file in [
-            leon.join("cha000_00.mesh.221108797"),
-            gun.join("wp5826.mesh.221108797"),
-            jill.join("pl2000.mesh.1902042334"),
-            jill.join("other.mesh.1"),
-            root.join("a.uemodel"),
-        ] {
-            fs::write(file, b"x").unwrap();
-        }
+        let mesh = b"MESH....";
+        fs::write(root.join("a.uemodel"), b"x").unwrap();
+        // In the FModel root an RE mesh is not looked for.
+        fs::write(root.join("stray.mesh.221108797"), mesh).unwrap();
+        fs::write(leon.join("cha000_00.mesh.221108797"), mesh).unwrap();
+        fs::write(gun.join("wp5826.mesh.221108797"), mesh).unwrap();
+        fs::write(jill.join("pl2000.mesh.1902042334"), mesh).unwrap();
+        fs::write(jill.join("em0000.mesh.5"), mesh).unwrap();
+        // Named like a mesh but not one.
+        fs::write(jill.join("fake.mesh.1902042334"), b"nope").unwrap();
 
         // Off by default: only the .uemodel is found.
         let mut finder = Finder::default();
         scan_and_wait(&mut finder, &root);
         assert_eq!(finder.visible().len(), 1);
 
-        let mut settings = ReSettings { show_in_files: true, ..ReSettings::default() };
+        let mut settings = ReSettings { show_in_files: true, folders: vec![re4.clone(), re3.clone()] };
         finder.configure_re(&settings);
         assert!(finder.pending_scan);
         scan_and_wait(&mut finder, &root);
         let names = |f: &Finder| -> Vec<String> { f.visible().into_iter().map(|i| f.results[i].name.clone()).collect() };
-        // Characters only: the weapon and the unknown number are left out.
-        assert_eq!(names(&finder), ["a.uemodel", "cha000_00.mesh.RE4", "pl2000.mesh.RE3"]);
-        assert_eq!(finder.found_games.iter().cloned().collect::<Vec<_>>(), ["RE3", "RE4"]);
+        // Characters only: the weapon is left out, and the fake file is never listed.
+        assert_eq!(names(&finder), ["a.uemodel", "cha000_00.mesh.RE4", "em0000.mesh.5", "pl2000.mesh.RE3"]);
+        // The game menu is filled from what was found.
+        assert_eq!(finder.found_games.iter().cloned().collect::<Vec<_>>(), ["RE3", "RE4", "Unknown"]);
 
         finder.characters_only = false;
-        assert_eq!(finder.visible().len(), 4);
+        assert_eq!(finder.visible().len(), 5);
         finder.characters_only = true;
         finder.game_filter = Some("RE3".to_owned());
         assert_eq!(names(&finder), ["a.uemodel", "pl2000.mesh.RE3"]);
@@ -1042,7 +1064,18 @@ mod tests {
         settings.show_in_files = false;
         finder.configure_re(&settings);
         assert!(finder.game_filter.is_none() && finder.format == Format::UeModel);
-        fs::remove_dir_all(&root).unwrap();
+
+        // With no FModel folder at all, the RE folders still list.
+        let mut only_re = Finder::default();
+        only_re.configure_re(&ReSettings { show_in_files: true, folders: vec![re3] });
+        let ctx = egui::Context::default();
+        only_re.begin_scan(None);
+        while only_re.receiver.is_some() {
+            only_re.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(only_re.visible().len(), 2);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

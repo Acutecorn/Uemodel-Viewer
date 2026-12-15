@@ -78,15 +78,17 @@ compressed textures (versions `241106027`, `250813143`, `251111100`) are support
 #### Listing RE Engine meshes in the Files tab
 
 Every game uses its own number after `.mesh.`, and the extractions of different games are not
-in one folder, so the Files tab only looks for the games you list.
+in one folder, so you tell the app where they are.
 
-1. In **Settings > RE Engine games**, tick **Show RE Engine meshes in the Files tab**. It is off at first
-   so the list is not flooded, and the app remembers your choice.
-2. The list starts with RE2, RE3, DMC5, RE4 (remake), RE8 and RE9. Use **+ Add game** for others: type a name and
-   the number after `.mesh.`, or press **From a .mesh file…** to read it from a file's name. **Remove** drops a game.
-3. In the Files tab an **RE Engine** menu appears next to **Format**. It lists the games found in the scanned folder, and
-   the files show as `ch05_1000_Body.mesh.RE8` instead of `.mesh.2101050001`. Search matches the game name too.
-   **Format > RE Engine only** hides the other model files.
+1. In **Settings > RE Engine games**, press **+ Add folder…** for each folder you extracted RE Engine
+   files to (the one that holds `natives`). **Remove** takes a folder out.
+2. Tick **Show RE Engine meshes in the Files tab**. It is off at first so the list is not flooded, and the
+   app remembers your choice.
+3. In the Files tab an **RE Engine** menu appears next to **Format**. It lists the games found in those folders,
+   read from the `.mesh.NUMBER` of each file (RE2, RE3, DMC5, RE4, RE8 and RE9 are recognized; any other
+   number is listed as Unknown). The files show as `ch05_1000_Body.mesh.RE8` instead of
+   `.mesh.2101050001`, and search matches the game name too. **Format > RE Engine only** hides the other model files.
+   Only files that really start like an RE Engine mesh are listed.
 4. **Characters only** (on by default) hides stages, props, weapons and items. A mesh counts as a character when
    it is under `character/ch/`, `character/player/` or `character/bow/`, or is named like `pl2000`, `em0000` or
    `ch05_1000`. These rules follow the folders in the community "Ultimate file list" threads

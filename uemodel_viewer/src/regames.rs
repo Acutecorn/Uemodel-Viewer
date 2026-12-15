@@ -1,8 +1,9 @@
-//! RE Engine games for the Files tab.
+//! RE Engine meshes for the Files tab.
 //!
 //! Every RE Engine game gives its meshes a different number: `ch05_1000_Body.mesh.2101050001`
-//! is Village, `.mesh.221108797` is RE4. So the games the Files tab looks for are a list the
-//! user can extend, each one a name and the number it puts after `.mesh.`.
+//! is Village, `.mesh.221108797` is RE4. The extractions of different games are not kept in one
+//! folder, so the user lists the folders to look in, and the game of each mesh is read from that
+//! number.
 //!
 //! Games have a lot of meshes that are not characters (stages, props, weapons, items). The
 //! character rules follow how the community file lists (residentevilmodding.boards.net,
@@ -14,46 +15,35 @@
 //! - RE:Verse uses `Character/Player/` and `Character/BOW/`.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReGame {
-    pub name: String,
-    /// The number after `.mesh.`.
-    pub mesh: u32,
-}
-
-impl ReGame {
-    fn new(name: &str, mesh: u32) -> Self {
-        Self { name: name.to_owned(), mesh }
-    }
-}
-
-/// What is remembered about RE Engine games between runs.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What is remembered about RE Engine meshes between runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReSettings {
     /// Off at first, so the list is not flooded the first time the app starts.
     pub show_in_files: bool,
-    pub games: Vec<ReGame>,
-}
-
-impl Default for ReSettings {
-    fn default() -> Self {
-        Self { show_in_files: false, games: default_games() }
-    }
+    /// Where the extracted RE Engine files are, one folder per game or one for all.
+    pub folders: Vec<PathBuf>,
 }
 
 /// The games whose mesh numbers are known from real files and the community lists.
-pub fn default_games() -> Vec<ReGame> {
-    vec![
-        ReGame::new("RE2", 1_808_312_334),
-        ReGame::new("RE3", 1_902_042_334),
-        ReGame::new("DMC5", 1_808_282_334),
-        ReGame::new("RE8", 2_101_050_001),
-        ReGame::new("RE4", 221_108_797),
-        ReGame::new("RE9", 250_925_211),
-    ]
+const KNOWN: [(&str, u32); 6] = [
+    ("RE2", 1_808_312_334),
+    ("RE3", 1_902_042_334),
+    ("DMC5", 1_808_282_334),
+    ("RE8", 2_101_050_001),
+    ("RE4", 221_108_797),
+    ("RE9", 250_925_211),
+];
+
+pub fn known_game(number: u32) -> Option<&'static str> {
+    KNOWN.iter().find(|(_, n)| *n == number).map(|(name, _)| *name)
+}
+
+/// The game a mesh number belongs to, as shown in the game menu.
+pub fn game_label(number: u32) -> String {
+    known_game(number).map_or_else(|| "Unknown".to_owned(), str::to_owned)
 }
 
 /// `body.mesh.2101050001` -> (`body`, 2101050001). `None` for anything else.
@@ -67,18 +57,13 @@ pub fn parse_mesh_name(file_name: &str) -> Option<(&str, u32)> {
     Some((&file_name[..at], number.parse().ok()?))
 }
 
-/// The number typed by the user, or taken from a file name such as `x.mesh.221108797`.
-pub fn parse_number(text: &str) -> Option<u32> {
-    let text = text.trim();
-    match parse_mesh_name(text) {
-        Some((_, number)) => Some(number),
-        None => text.parse().ok(),
-    }
-}
-
 /// The name shown in the list: `body.mesh.RE8` instead of `body.mesh.2101050001`.
-pub fn display_name(stem: &str, game: &str) -> String {
-    format!("{stem}.mesh.{game}")
+/// A number that belongs to no known game stays as it is.
+pub fn display_name(stem: &str, number: u32) -> String {
+    match known_game(number) {
+        Some(game) => format!("{stem}.mesh.{game}"),
+        None => format!("{stem}.mesh.{number}"),
+    }
 }
 
 /// Whether a mesh is a character (and not a prop, weapon, stage or item).
@@ -101,22 +86,6 @@ fn character_stem(stem: &str) -> bool {
     }
 }
 
-/// Why `game` cannot be added to `games`, if it cannot.
-pub fn check_new(games: &[ReGame], name: &str, number: &str) -> Result<ReGame, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("Type a name for the game.".to_owned());
-    }
-    let mesh = parse_number(number).ok_or_else(|| "The mesh number is the digits after .mesh., for example 221108797.".to_owned())?;
-    if let Some(existing) = games.iter().find(|g| g.mesh == mesh) {
-        return Err(format!("{} already uses .mesh.{mesh}.", existing.name));
-    }
-    if games.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
-        return Err(format!("There is already a game called {name}."));
-    }
-    Ok(ReGame { name: name.to_owned(), mesh })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,15 +97,8 @@ mod tests {
         assert_eq!(parse_mesh_name("a.mesh"), None);
         assert_eq!(parse_mesh_name("a.mesh.x64"), None);
         assert_eq!(parse_mesh_name("a.mdf2.10"), None);
+        assert_eq!(parse_mesh_name(".mesh.221108797"), None);
         assert_eq!(parse_mesh_name("a.mesh.99999999999"), None);
-    }
-
-    #[test]
-    fn numbers_may_be_pasted_as_a_file_name() {
-        assert_eq!(parse_number(" 221108797 "), Some(221_108_797));
-        assert_eq!(parse_number("cha000_00.mesh.221108797"), Some(221_108_797));
-        assert_eq!(parse_number(".mesh.221108797"), None);
-        assert_eq!(parse_number("abc"), None);
     }
 
     #[test]
@@ -165,24 +127,17 @@ mod tests {
     }
 
     #[test]
-    fn new_games_are_checked() {
-        let games = default_games();
-        assert!(check_new(&games, "", "5").is_err());
-        assert!(check_new(&games, "X", "nope").is_err());
-        assert!(check_new(&games, "Another RE4", "221108797").unwrap_err().contains("RE4"));
-        assert!(check_new(&games, "re4", "5").is_err());
-        assert_eq!(check_new(&games, " SF6 ", "x.mesh.230110883").unwrap(), ReGame::new("SF6", 230_110_883));
+    fn games_are_read_from_the_number() {
+        assert_eq!(game_label(2_101_050_001), "RE8");
+        assert_eq!(game_label(5), "Unknown");
+        assert_eq!(display_name("body", 2_101_050_001), "body.mesh.RE8");
+        assert_eq!(display_name("body", 5), "body.mesh.5");
     }
 
     #[test]
-    fn names_show_the_game() {
-        assert_eq!(display_name("body", "RE8"), "body.mesh.RE8");
-    }
-
-    #[test]
-    fn off_by_default_with_games_listed() {
-        let settings: ReSettings = serde_json::from_str("{}").unwrap();
+    fn off_by_default_and_old_settings_are_ignored() {
+        let settings: ReSettings = serde_json::from_str(r#"{"games": [{"name": "X", "mesh": 1}]}"#).unwrap();
         assert!(!settings.show_in_files);
-        assert_eq!(settings.games, default_games());
+        assert!(settings.folders.is_empty());
     }
 }
