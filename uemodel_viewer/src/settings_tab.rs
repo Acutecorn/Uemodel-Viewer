@@ -84,43 +84,33 @@ impl SettingsTab {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
         let mut chosen = None;
 
-        ui.heading("Default folder");
-        ui.label("The Files tab lists this folder when the app starts. Use the folder FModel exports to.");
-        let current = self.settings.default_folder.as_ref().map(|p| p.display().to_string());
-        ui.strong(current.unwrap_or_else(|| "Not set".to_owned()));
-        ui.horizontal(|ui| {
-            if ui.button("Choose folder…").clicked() {
-                chosen = rfd::FileDialog::new().pick_folder();
-            }
-            if ui.button("Use FModel's folder").on_hover_text("Read the export folder from FModel's settings").clicked() {
-                chosen = settings::fmodel_export_folder();
-                if chosen.is_none() {
-                    self.message = Some(Err("FModel's export folder was not found. Choose it by hand.".to_owned()));
+        section(ui, "Default folder", |ui| {
+            note(ui, "The Files tab lists this folder when the app starts. Use the folder FModel exports to.");
+            let current = self.settings.default_folder.as_ref().map(|p| p.display().to_string());
+            ui.strong(current.unwrap_or_else(|| "Not set".to_owned()));
+            ui.horizontal(|ui| {
+                if ui.button("Choose folder…").clicked() {
+                    chosen = rfd::FileDialog::new().pick_folder();
                 }
-            }
-            if ui.add_enabled(self.settings.default_folder.is_some(), egui::Button::new("Clear")).clicked() {
-                self.set_folder(None);
-            }
+                if ui.button("Use FModel's folder").on_hover_text("Read the export folder from FModel's settings").clicked() {
+                    chosen = settings::fmodel_export_folder();
+                    if chosen.is_none() {
+                        self.message = Some(Err("FModel's export folder was not found. Choose it by hand.".to_owned()));
+                    }
+                }
+                if ui.add_enabled(self.settings.default_folder.is_some(), egui::Button::new("Clear")).clicked() {
+                    self.set_folder(None);
+                }
+            });
         });
         if let Some(folder) = &chosen {
             self.set_folder(Some(folder.clone()));
         }
 
-        ui.add_space(16.0);
-        ui.heading("Appearance");
-        self.appearance(ui);
-
-        ui.add_space(16.0);
-        ui.heading("Bone names for mirroring");
-        self.bone_naming(ui);
-
-        ui.add_space(16.0);
-        ui.heading("Blender add-on");
-        self.blender_addon(ui);
-
-        ui.add_space(16.0);
-        ui.heading("Open model files with this app");
-        self.associations(ui);
+        section(ui, "Appearance", |ui| self.appearance(ui));
+        section(ui, "Bone names for mirroring", |ui| self.bone_naming(ui));
+        section(ui, "Blender add-on", |ui| self.blender_addon(ui));
+        section(ui, "Open model files with this app", |ui| self.associations(ui));
 
         if let Some(message) = &self.message {
             ui.add_space(12.0);
@@ -174,7 +164,7 @@ impl SettingsTab {
     }
 
     fn bone_naming(&mut self, ui: &mut egui::Ui) {
-        ui.label("Bones that start with one of these are renamed the way Blender wants for mirroring: Bip001-L-Hand becomes Hand.L, and Bip001-R-Hand becomes Hand.R.");
+        note(ui, "Bones that start with one of these are renamed the way Blender wants for mirroring: Bip001-L-Hand becomes Hand.L, and Bip001-R-Hand becomes Hand.R.");
         let before = self.settings.bones.clone();
         let naming = &mut self.settings.bones;
         ui.checkbox(&mut naming.enabled, "Rename bones (also switched in the Viewer toolbar)");
@@ -202,7 +192,7 @@ impl SettingsTab {
     }
 
     fn blender_addon(&mut self, ui: &mut egui::Ui) {
-        ui.label(format!(
+        note(ui, &format!(
             "Send to Blender needs the UEModel Viewer Bridge add-on (version {} is built into this app).",
             blender_addon::bundled_version()
         ));
@@ -277,10 +267,10 @@ impl SettingsTab {
 
     fn associations(&mut self, ui: &mut egui::Ui) {
         if !cfg!(windows) {
-            ui.label("Only available on Windows.");
+            note(ui, "Only available on Windows.");
             return;
         }
-        ui.label(format!("Double-clicking a {} file opens it here.", associate::EXTENSIONS.join(", ")));
+        note(ui, &format!("Double-clicking a {} file opens it here.", associate::EXTENSIONS.join(", ")));
         let status = self.status.get_or_insert_with(associate::status);
         let list = |extensions: &[&str]| if extensions.is_empty() { "none".to_owned() } else { extensions.join(", ") };
         ui.label(format!("Opening with this app now: {}", list(&status.ours)));
@@ -326,6 +316,31 @@ impl SettingsTab {
             }
         }
     }
+}
+
+/// One settings group: a card with a large title, a rule, then the options.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let visuals = ui.visuals().clone();
+    egui::Frame::new()
+        .fill(visuals.faint_bg_color)
+        .stroke(visuals.widgets.noninteractive.bg_stroke)
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(title).size(20.0).strong().color(visuals.strong_text_color()));
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            add(ui);
+        });
+    ui.add_space(12.0);
+}
+
+/// An explanation under a title: smaller and dimmer than the options, so the two do not blend.
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(ui.text_style_height(&egui::TextStyle::Body) * 0.88).color(ui.visuals().weak_text_color()));
 }
 
 /// A color picker with a way back to the theme's own color.
