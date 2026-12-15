@@ -633,13 +633,21 @@ fn delete_buffer(gl: &glow::Context, buffer: Buffer) {
 }
 
 fn load_texture(gl: &glow::Context, path: &Path) -> Result<glow::Texture, String> {
-    let mut image = image::open(path).map_err(|e| e.to_string())?;
+    let mut rgba = if let Some(pixels) = crate::cache::image(path) {
+        pixels
+    } else {
+        let (w, h, pixels) = crate::cache::decode(&crate::cache::TEXTURES, || crate::cache::stamp(path), || {
+            let rgba = image::open(path)?.into_rgba8();
+            Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+        }).map_err(|e| e.to_string())?;
+        std::sync::Arc::new(image::RgbaImage::from_raw(w, h, pixels).ok_or("Invalid texture dimensions")?)
+    };
     // SAFETY: a plain query on the current context.
     let limit = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) }.clamp(1024, 8192) as u32;
-    if image.width() > limit || image.height() > limit {
-        image = image.resize(limit, limit, image::imageops::FilterType::Triangle);
+    if rgba.width() > limit || rgba.height() > limit {
+        let image = image::DynamicImage::ImageRgba8(std::sync::Arc::unwrap_or_clone(rgba));
+        rgba = std::sync::Arc::new(image.resize(limit, limit, image::imageops::FilterType::Triangle).into_rgba8());
     }
-    let rgba = image.to_rgba8();
     // SAFETY: `rgba` holds exactly width * height * 4 bytes.
     unsafe {
         let texture = gl.create_texture()?;

@@ -1216,8 +1216,7 @@ impl Container {
     }
 
     /// The materials of the container that belong to the given mesh slots
-    /// (name, material path), with their textures decoded to PNG files in
-    /// `cache`. Textures that are not in the container (the game's own) are
+    /// (name, material path), with their textures decoded to RGBA in memory. Textures that are not in the container (the game's own) are
     /// left out. Failures are reported through `log`.
     pub fn materials(&self, wanted: &[(&str, &str)], cache: &Path, log: &dyn Fn(String)) -> HashMap<String, crate::assets::Material> {
         let mut out = HashMap::new();
@@ -1243,25 +1242,22 @@ impl Container {
                 let Some(&tex_chunk) = self.textures.get(&import) else { continue };
                 let Some(tex_file) = self.file_of(tex_chunk) else { continue };
                 let tex_name = tex_file.trim_end_matches(".uasset");
-                let png = cache.join(format!("{}.png", tex_name.replace('/', "__")));
-                if !png.is_file() {
-                    let saved = self.decode_texture(tex_chunk).and_then(|(w, h, px)| {
-                        std::fs::create_dir_all(cache)?;
-                        let mut buf = Vec::new();
-                        let enc = image::codecs::png::PngEncoder::new_with_quality(&mut buf, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
-                        image::ImageEncoder::write_image(enc, &px, w as u32, h as u32, image::ExtendedColorType::Rgba8)?;
-                        std::fs::write(&png, buf)?;
-                        Ok(())
-                    });
-                    if let Err(e) = saved {
+                let filename = tex_name.rsplit('/').next().unwrap_or(tex_name).replace(|c: char| !c.is_alphanumeric() && c != '-', "_");
+                let mut png = cache.join(format!("{filename}.png"));
+                let decoded = crate::cache::decode(&crate::cache::TEXTURES,
+                    || crate::cache::hash((cache, tex_chunk)), || self.decode_texture(tex_chunk));
+                let (w, h, px) = match decoded {
+                    Ok(data) => data,
+                    Err(e) => {
                         log(format!("Could not read texture {tex_file}: {e:#}"));
                         continue;
                     }
-                }
+                };
+                let pixels = crate::cache::register(&mut png, w, h, px);
                 let leaf = tex_name.rsplit('/').next().unwrap_or(tex_name);
                 // Several packs name the texture file after its channels only.
                 let leaf = if leaf.len() <= 3 { tex_name.replace('/', "_") } else { leaf.to_owned() };
-                refs.push(crate::assets::TextureRef { parameter, name: leaf, game_path: format!("/{tex_name}"), path: Some(png) });
+                refs.push(crate::assets::TextureRef { pixels: Some(pixels), parameter, name: leaf, game_path: format!("/{tex_name}"), path: Some(png) });
             }
             let json = PathBuf::from(format!("{}#{}", self.path.display(), file));
             out.insert(name.to_lowercase(), crate::assets::Material { json, textures: refs });
@@ -1345,7 +1341,7 @@ mod tests {
                     ("crystal_inst", "crystal_D"),
                 ] {
                     assert!(materials[slot].textures.iter().any(|t| {
-                        t.name == texture && t.path.as_ref().is_some_and(|p| p.is_file())
+                        t.name == texture && t.pixels.is_some()
                     }), "missing {texture} for {slot}");
                 }
                 selected = true;

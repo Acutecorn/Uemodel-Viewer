@@ -74,6 +74,7 @@ pub fn parse_mdf(d: &[u8], version: u32) -> Result<Vec<MdfMaterial>> {
     Ok(out)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Tex {
     pub width: usize,
     pub height: usize,
@@ -290,24 +291,13 @@ fn decode(mesh: &Path, rel: &str, log: &dyn Fn(String)) -> Option<Tex> {
         log(format!("Texture not found: {rel} (looked for {}.tex.* in a natives/stm folder above the mesh and next to it)", rel.trim_end_matches(".tex")));
         return None;
     };
-    match std::fs::read(&file).map_err(anyhow::Error::from).and_then(|b| read_tex(&b)) {
+    match crate::cache::decode(&crate::cache::TEXTURES, || crate::cache::stamp(&file), || read_tex(&std::fs::read(&file)?)) {
         Ok(t) => Some(t),
         Err(e) => {
             log(format!("Could not read texture {}: {e:#}", file.display()));
             None
         }
     }
-}
-
-fn save(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut buf = Vec::new();
-    let enc = image::codecs::png::PngEncoder::new_with_quality(&mut buf, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Sub);
-    image::ImageEncoder::write_image(enc, rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8)?;
-    std::fs::write(path, buf)?;
-    Ok(())
 }
 
 /// Nearest-neighbour resample of an RGBA image.
@@ -326,7 +316,7 @@ fn resize(t: &Tex, w: usize, h: usize) -> Vec<u8> {
 }
 
 /// The materials of the mesh slots (name, path), with their textures
-/// decoded to PNG in `cache`: colour from the `ALBM` map, a normal map from
+/// decoded to RGBA: colour from the `ALBM` map, a normal map from
 /// `NRMR`, and an ORM map built from the occlusion of `ATOS`, the roughness in
 /// the alpha of `NRMR` and the metal in the alpha of `ALBM`.
 pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn Fn(String)) -> HashMap<String, Material> {
@@ -377,14 +367,13 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
         let nrmr = get(&normal).map(|t| (t.width, t.height, t.rgba.clone()));
         let ao = get(&atos).map(|t| Tex { width: t.width, height: t.height, rgba: t.rgba.clone() });
         if let (Some((w, h, px)), Some(l)) = (&albm, leaf(&albedo)) {
-            let p = path_of("color", &l);
+            let mut p = path_of("color", &l);
             let opaque: Vec<u8> = px.chunks(4).flat_map(|c| [c[0], c[1], c[2], 255]).collect();
-            if save(&p, *w, *h, &opaque).is_ok() {
-                refs.push(TextureRef { parameter: "BaseColor".into(), name: l, game_path: albedo.clone().unwrap_or_default(), path: Some(p) });
-            }
+            let pixels = crate::cache::register(&mut p, *w, *h, opaque);
+            refs.push(TextureRef { pixels: Some(pixels), parameter: "BaseColor".into(), name: l, game_path: albedo.clone().unwrap_or_default(), path: Some(p) });
         }
         if let (Some((w, h, px)), Some(l)) = (&nrmr, leaf(&normal)) {
-            let p = path_of("normal", &l);
+            let mut p = path_of("normal", &l);
             // Red and green carry the normal; the engine's blue is not one.
             let n: Vec<u8> = px
                 .chunks(4)
@@ -394,9 +383,8 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
                     [c[0], c[1], ((z * 0.5 + 0.5) * 255.0).round() as u8, 255]
                 })
                 .collect();
-            if save(&p, *w, *h, &n).is_ok() {
-                refs.push(TextureRef { parameter: "Normal".into(), name: l.clone(), game_path: normal.clone().unwrap_or_default(), path: Some(p) });
-            }
+            let pixels = crate::cache::register(&mut p, *w, *h, n);
+            refs.push(TextureRef { pixels: Some(pixels), parameter: "Normal".into(), name: l.clone(), game_path: normal.clone().unwrap_or_default(), path: Some(p) });
             // Packed: R occlusion, G roughness, B metal.
             let (ow, oh) = (*w, *h);
             let occ = ao.as_ref().map(|t| resize(t, ow, oh));
@@ -407,10 +395,9 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
                 .chunks(3)
                 .flat_map(|c| [c[0], c[1], c[2], 255])
                 .collect();
-            let p = path_of("orm", &l);
-            if save(&p, ow, oh, &orm).is_ok() {
-                refs.push(TextureRef { parameter: "ORM".into(), name: format!("{l}_orm"), game_path: String::new(), path: Some(p) });
-            }
+            let mut p = path_of("orm", &l);
+            let pixels = crate::cache::register(&mut p, ow, oh, orm);
+            refs.push(TextureRef { pixels: Some(pixels), parameter: "ORM".into(), name: format!("{l}_orm"), game_path: String::new(), path: Some(p) });
         }
         out.insert(name.to_lowercase(), Material { json: mdf_path.clone(), textures: refs });
     }
@@ -554,7 +541,9 @@ mod tests {
         let m = materials(&mesh, &[("Body_Mat", "")], &cache, &|s| println!("{s}"));
         let refs = &m["body_mat"].textures;
         assert_eq!(refs.len(), 1);
-        assert!(refs[0].path.as_ref().unwrap().is_file());
+        assert!(!cache.exists());
+        assert!(crate::cache::image(refs[0].path.as_ref().unwrap()).is_some());
+        assert!(refs[0].pixels.is_some());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -575,7 +564,7 @@ mod tests {
         let Ok(list) = std::env::var("TEX_DUMP") else { return };
         for f in list.split(':') {
             let t = read_tex(&std::fs::read(f).unwrap()).unwrap();
-            save(Path::new(&format!("/tmp/texdump_{}.png", Path::new(f).file_name().unwrap().to_string_lossy())), t.width, t.height, &t.rgba).unwrap();
+            image::save_buffer(Path::new(&format!("/tmp/texdump_{}.png", Path::new(f).file_name().unwrap().to_string_lossy())), &t.rgba, t.width as u32, t.height as u32, image::ColorType::Rgba8).unwrap();
         }
     }
 }

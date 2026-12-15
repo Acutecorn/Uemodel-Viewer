@@ -13,6 +13,7 @@ const ATTRIBUTE_RESTRUCTURE: u8 = 10;
 const LATEST: u8 = 10;
 
 #[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Model {
     pub name: String,
     /// What to show in the UI, such as "UEFormat v10".
@@ -22,6 +23,7 @@ pub struct Model {
 }
 
 #[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Lod {
     pub name: String,
     pub positions: Vec<[f32; 3]>,
@@ -37,6 +39,7 @@ pub struct Lod {
 
 /// A range of the index buffer drawn with one material.
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Section {
     pub material: String,
     /// Unreal object path of the material, empty before file version 6.
@@ -45,6 +48,7 @@ pub struct Section {
     pub index_count: usize,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Bone {
     pub name: String,
     pub parent: i32,

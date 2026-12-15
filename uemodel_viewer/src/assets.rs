@@ -11,6 +11,7 @@ pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "tga", "bmp", "we
 
 #[derive(Clone)]
 pub struct TextureRef {
+    pub pixels: Option<std::sync::Arc<image::RgbaImage>>,
     pub parameter: String,
     pub name: String,
     pub game_path: String,
@@ -216,7 +217,7 @@ fn texture_ref(parameter: &str, object_name: &str, object_path: &str, model_dir:
     let path = find_by_game_path(model_dir, object_path, &IMAGE_EXTENSIONS)
         .or_else(|| [from_path, from_name].iter().find_map(|c| on_disk.get(&c.to_lowercase()).cloned()));
     let name = if from_path.is_empty() { from_name } else { from_path };
-    TextureRef { parameter: parameter.to_owned(), name: name.to_owned(), game_path: object_path.to_owned(), path }
+    TextureRef { pixels: None, parameter: parameter.to_owned(), name: name.to_owned(), game_path: object_path.to_owned(), path }
 }
 
 /// Shared particle and gem textures, never a part's own colour or normal map.
@@ -477,7 +478,7 @@ mod tests {
     }
 
     fn texture(parameter: &str, name: &str) -> TextureRef {
-        TextureRef { parameter: parameter.into(), name: name.into(), game_path: String::new(), path: Some(name.into()) }
+        TextureRef { pixels: None, parameter: parameter.into(), name: name.into(), game_path: String::new(), path: Some(name.into()) }
     }
 
     #[test]

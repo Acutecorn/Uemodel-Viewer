@@ -10,7 +10,7 @@ file and enable it. Listens on this computer only (127.0.0.1).
 bl_info = {
     "name": "UEModel Viewer Bridge",
     "author": "UEModel Previewer",
-    "version": (1, 7, 0),
+    "version": (1, 7, 1),
     "blender": (4, 2, 0),
     "location": "Runs in the background",
     "description": "Import models sent from UEModel Previewer",
@@ -83,7 +83,10 @@ def _serve(server: socket.socket) -> None:
 def _image(path: str | None):
     if not path or Path(path).suffix.lower() not in IMAGE_EXTENSIONS or not Path(path).is_file():
         return None
-    return bpy.data.images.load(path, check_existing=True)
+    image = bpy.data.images.load(path, check_existing=True)
+    if "uemodel_viewer_cache" in Path(path).parts and not image.packed_file:
+        image.pack()
+    return image
 
 
 def _make_transparent(material) -> None:

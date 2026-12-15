@@ -18,6 +18,7 @@ pub struct SettingsTab {
     message: Option<Result<String, String>>,
     /// A change still to be written, once the mouse button is let go.
     unsaved: bool,
+    cache_size: Option<(std::time::Instant, u64)>,
     /// `Some` while the "install the Blender add-on" window is open.
     blender: Option<BlenderDialog>,
 }
@@ -81,8 +82,54 @@ impl SettingsTab {
     }
 
     /// Draw the tab. Returns the default folder when the user picks a new one.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+    pub fn show(&mut self, ui: &mut egui::Ui, importing: bool) -> Option<PathBuf> {
         let mut chosen = None;
+
+        section(ui, "Cache", |ui| {
+            let root = crate::cache::root();
+            let mut enabled = self.settings.persistent_cache;
+            let mut changed = false;
+            if ui.checkbox(&mut enabled, "Enable persistent disk cache").changed() {
+                if !enabled || rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title("Enable persistent disk cache?")
+                    .set_description(format!("Files will be kept between sessions in {}.\n\nChoose Disk for models or textures to reuse decoded data on later loads. Blender export files will also be kept. The folder can grow over time. Use Clear cache to free space.", root.display()))
+                    .set_buttons(rfd::MessageButtons::OkCancel)
+                    .show() == rfd::MessageDialogResult::Ok
+                {
+                    self.settings.persistent_cache = enabled;
+                    changed = true;
+                }
+            }
+            if self.settings.persistent_cache {
+                for (label, disk) in [("Model decoding", &mut self.settings.disk_models), ("Texture decoding", &mut self.settings.disk_textures)] {
+                    egui::ComboBox::from_label(label).selected_text(if *disk { "Disk" } else { "RAM" }).show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(disk, false, "RAM").changed();
+                        changed |= ui.selectable_value(disk, true, "Disk").changed();
+                    });
+                }
+                note(ui, "Disk saves decoded data for reuse. Changes apply to new loads.");
+                ui.label(root.display().to_string());
+                if self.cache_size.is_none_or(|(at, _)| at.elapsed().as_secs() >= 2) {
+                    let bytes = walkdir::WalkDir::new(&root).follow_root_links(false).into_iter().flatten()
+                        .filter(|e| e.file_type().is_file()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
+                    self.cache_size = Some((std::time::Instant::now(), bytes));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(format!("Cache size  {:.2} MiB", self.cache_size.unwrap().1 as f64 / 1048576.0));
+                    if ui.add_enabled(!importing, egui::Button::new("Clear cache")).on_disabled_hover_text("Waiting for Blender").clicked() {
+                        self.message = Some(crate::cache::clear().map(|_| "Cache cleared.".to_owned()).map_err(|e| e.to_string()));
+                        self.cache_size = None;
+                    }
+                });
+            } else {
+                note(ui, "Models and textures use RAM. Temporary Blender files and any existing cache are deleted on exit.");
+            }
+            if changed {
+                crate::cache::configure(&self.settings);
+                self.save();
+            }
+        });
 
         section(ui, "Default folder", |ui| {
             note(ui, "The Files tab lists this folder when the app starts. Use the folder FModel exports to.");

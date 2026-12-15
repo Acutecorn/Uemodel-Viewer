@@ -6,6 +6,7 @@ mod assets;
 mod associate;
 mod blender_addon;
 mod bonenames;
+mod cache;
 mod classic;
 mod bridge;
 mod console;
@@ -67,23 +68,22 @@ struct Part {
 
 impl Part {
     fn load(path: &Path) -> anyhow::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let model = match ext.as_str() {
-            _ if remesh::is_mesh(&bytes) => remesh::parse(&bytes, stem.split('.').next().unwrap_or(&stem))?,
-            "psk" | "pskx" => psk::parse(&bytes, &stem)?,
-            "obj" => obj::parse(&bytes, &stem)?,
-            "fbx" => fbx::parse(&bytes, &stem)?,
-            _ => uemodel::parse(&bytes)?,
-        };
-        if remesh::is_mesh(&bytes) {
-            let cache = std::env::temp_dir().join("uemodel_viewer_cache").join(format!("re_{:x}", {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                path.hash(&mut h);
-                h.finish()
-            }));
+        cache::prune();
+        let (model, is_mesh) = cache::decode(&cache::MODELS, || cache::stamp(path), || {
+            let bytes = std::fs::read(path)?;
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let model = match ext.as_str() {
+                _ if remesh::is_mesh(&bytes) => remesh::parse(&bytes, stem.split('.').next().unwrap_or(&stem))?,
+                "psk" | "pskx" => psk::parse(&bytes, &stem)?,
+                "obj" => obj::parse(&bytes, &stem)?,
+                "fbx" => fbx::parse(&bytes, &stem)?,
+                _ => uemodel::parse(&bytes)?,
+            };
+            Ok((model, remesh::is_mesh(&bytes)))
+        })?;
+        if is_mesh {
+            let cache = cache::root().join(format!("re_{:x}", cache::hash(path)));
             let materials = |names: &[(&str, &str)]| retex::materials(path, names, &cache, &|m| console::warn(m));
             return Self::from_model_with(path, model, Some(&materials));
         }
@@ -130,11 +130,23 @@ impl Part {
     /// The file Blender gets. RE Engine meshes and container models have no
     /// Blender importer, so they are converted to a `.pskx` first.
     fn file_for_blender(&self) -> anyhow::Result<PathBuf> {
+        for slot in &self.slots {
+            for path in [&slot.color_map, &slot.normal_map, &slot.packed_map].into_iter().flatten() {
+                if let Some(pixels) = slot.material.iter().flat_map(|m| &m.textures)
+                    .find(|t| t.path.as_ref() == Some(path)).and_then(|t| t.pixels.as_ref())
+                {
+                    if !path.is_file() {
+                        std::fs::create_dir_all(path.parent().unwrap())?;
+                        pixels.save(path)?;
+                    }
+                }
+            }
+        }
         if self.native_for_blender() {
             return Ok(self.path.clone());
         }
         let bytes = psk::write(&self.model)?;
-        let dir = std::env::temp_dir().join("uemodel_viewer_cache").join("blender");
+        let dir = cache::root().join("blender");
         std::fs::create_dir_all(&dir)?;
         let hash = {
             use std::hash::{Hash, Hasher};
@@ -174,12 +186,10 @@ impl Part {
     }
 }
 
-/// Where the textures of a container are unpacked to, one folder per
-/// version of the file.
+/// Invalidate model and texture entries when either container file changes.
 fn container_cache(container: &ucas::Container) -> PathBuf {
-    let size = std::fs::metadata(&container.path).map(|m| m.len()).unwrap_or(0);
-    let name = container.path.file_stem().unwrap_or_default().to_string_lossy().replace(|c: char| !c.is_alphanumeric(), "_");
-    std::env::temp_dir().join("uemodel_viewer_cache").join(format!("{name}_{size}"))
+    let id = cache::hash((cache::stamp(&container.path), cache::stamp(&container.path.with_extension("utoc"))));
+    cache::root().join(format!("container_{id:x}"))
 }
 
 /// Explain in the console why a part might show up without textures.
@@ -524,6 +534,7 @@ impl App {
     }
 
     fn load_container_model(&mut self, container: &ucas::Container, index: usize, add: bool) {
+        cache::prune();
         let entry = &container.models[index];
         let path = PathBuf::from(format!("{}#{}", container.path.display(), entry.name));
         if self.scene.part(&path).is_some() {
@@ -532,7 +543,8 @@ impl App {
         }
         let cache = container_cache(container);
         let materials = |names: &[(&str, &str)]| container.materials(names, &cache, &|m| console::warn(m));
-        let part = container.load(entry).and_then(|model| Part::from_model_with(&path, model, Some(&materials)));
+        let part = cache::decode(&cache::MODELS, || cache::hash((&cache, index)), || container.load(entry))
+            .and_then(|model| Part::from_model_with(&path, model, Some(&materials)));
         match part {
             Ok(part) if add => {
                 self.current = self.scene.parts.len();
@@ -609,6 +621,9 @@ impl App {
     }
 
     fn send_to_blender(&mut self, ctx: &egui::Context, parts: &[&Part]) {
+        if self.blender.is_some() {
+            return;
+        }
         let merge = self.merge_skeletons && parts.len() > 1;
         let mut merge_now = merge;
         if merge {
@@ -1253,7 +1268,7 @@ impl eframe::App for App {
                 let frame = theme::frame(ctx, egui::Frame::central_panel(&ctx.style()));
                 egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        if let Some(folder) = self.settings.show(ui) {
+                        if let Some(folder) = self.settings.show(ui, self.blender.is_some()) {
                             self.finder.use_folder(folder);
                         }
                     });
@@ -1277,6 +1292,14 @@ impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.session = self.current_session();
         self.session.save();
+        if !self.settings.settings.persistent_cache {
+            if let Some(pending) = self.blender.take() {
+                let _ = pending.recv();
+            }
+            if let Err(e) = cache::clear() {
+                console::warn(format!("Could not remove temporary cache: {e}"));
+            }
+        }
         let Some(gl) = gl else { return };
         for stage in [&self.scene, &self.beside] {
             if let Ok(mut renderer) = stage.renderer.lock() {
@@ -1321,6 +1344,7 @@ fn main() -> eframe::Result<()> {
                 containers: Vec::new(),
                 picker: None,
             };
+            cache::configure(&app.settings.settings);
             app.finder.remember(&session.format, &session.hidden_folders);
             theme::install_fonts(&cc.egui_ctx);
             app.settings.settings.appearance.apply(&cc.egui_ctx);

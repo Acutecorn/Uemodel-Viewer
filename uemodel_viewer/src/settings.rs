@@ -11,6 +11,9 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub persistent_cache: bool,
+    pub disk_models: bool,
+    pub disk_textures: bool,
     /// Folder the Files tab lists when the app starts.
     pub default_folder: Option<PathBuf>,
     pub appearance: Appearance,
