@@ -44,14 +44,17 @@ pub struct MdfMaterial {
 }
 
 /// The `.mdf2.N` number picks the layout: 10 and 11 are Resident Evil 2 and
-/// Devil May Cry 5, 13 is Resident Evil 3, 19 to 23 are the later games.
+/// Devil May Cry 5, 13 is Resident Evil 3, 19 to 30 are the later games up
+/// to Resident Evil Village, 31 to 50 Resident Evil 4 and 51 and newer
+/// (Resident Evil 9) add more fields before the texture table offset.
 pub fn parse_mdf(d: &[u8], version: u32) -> Result<Vec<MdfMaterial>> {
     ensure!(d.starts_with(b"MDF\0"), "not an MDF file");
-    let (record, tex_stride) = match version {
-        0..=11 => (64, 0x18),
-        12..=18 => (64, 0x20),
-        19..=30 => (80, 0x20),
-        _ => bail!("material files of version {version} are not supported"),
+    let (record, tex_stride, tex_at) = match version {
+        0..=11 => (64, 0x18, 40),
+        12..=18 => (64, 0x20, 40),
+        19..=30 => (80, 0x20, 48),
+        31..=50 => (100, 0x20, 60),
+        _ => (108, 0x20, 68),
     };
     let count = u16_at(d, 6)?;
     let mut out = Vec::new();
@@ -59,9 +62,7 @@ pub fn parse_mdf(d: &[u8], version: u32) -> Result<Vec<MdfMaterial>> {
         let r = 16 + i * record;
         let name = wide(d, u64_at(d, r)?)?;
         let tex_count = u32_at(d, r + 20)?;
-        // Versions 19+ have 8 more bytes before the shader type.
-        let skip = if record == 80 { 8 } else { 0 };
-        let tex_header = u64_at(d, r + 40 + skip)?;
+        let tex_header = u64_at(d, r + tex_at)?;
         ensure!(tex_count < 512, "implausible texture count");
         let mut textures = Vec::new();
         for j in 0..tex_count {
@@ -428,7 +429,9 @@ mod tests {
     #[test]
     fn reads_sample_mdf_if_provided() {
         let Ok(path) = std::env::var("MDF_SAMPLE") else { return };
-        let m = parse_mdf(&std::fs::read(path).unwrap(), 13).unwrap();
+        // The version is the number after the last dot, like the app reads it.
+        let version = path.rsplit('.').next().unwrap_or("13").parse().unwrap_or(13);
+        let m = parse_mdf(&std::fs::read(path).unwrap(), version).unwrap();
         for x in &m {
             println!("{} {:?}", x.name, x.textures.iter().filter(|t| !is_placeholder(&t.1)).collect::<Vec<_>>());
         }
