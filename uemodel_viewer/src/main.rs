@@ -1250,7 +1250,9 @@ impl eframe::App for App {
                             }
                             let active = tab.map_or(self.console_open, |tab| self.tab == tab);
                             if aurora {
-                                let hover = ctx.animate_bool_with_time(response.id.with("aurora_hover"), response.hovered(), 0.14);
+                                let hover = if ui.style().animation_time > 0.0 {
+                                    ctx.animate_bool_with_time(response.id.with("aurora_hover"), response.hovered(), ui.style().animation_time * 0.55)
+                                } else if response.hovered() { 1.0 } else { 0.0 };
                                 let strength = if tab.is_none() && active { 1.0 } else { hover };
                                 if strength > 0.0 {
                                     p.rect_filled(rect.shrink(5.0), 11.0,

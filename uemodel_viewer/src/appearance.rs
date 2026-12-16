@@ -20,6 +20,13 @@ pub enum GameTheme {
     Aurora,
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Motion {
+    Off,
+    Reduced,
+    Full,
+}
+
 /// `None` keeps what the theme (light or dark, following Windows) uses.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,11 +39,12 @@ pub struct Appearance {
     pub modern: bool,
     #[serde(rename = "re4", skip_serializing_if = "Option::is_none")]
     pub game_theme: Option<GameTheme>,
+    pub motion: Motion,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None, modern: true, game_theme: None }
+        Self { font_size: DEFAULT_FONT_SIZE, text: None, background: None, highlight: None, modern: true, game_theme: None, motion: Motion::Full }
     }
 }
 
@@ -171,6 +179,13 @@ impl Appearance {
         if let Some(game) = self.game_theme {
             let stellar = game == GameTheme::StellarBlade;
             let aurora = game == GameTheme::Aurora;
+            if aurora {
+                style.animation_time = match self.motion {
+                    Motion::Off => 0.0,
+                    Motion::Reduced => 0.09,
+                    Motion::Full => 0.26,
+                };
+            }
             for font in style.text_styles.values_mut() {
                 if font.family == egui::FontFamily::Proportional {
                     font.family = egui::FontFamily::Name(if stellar || aurora { "stellar" } else { "re4" }.into());
@@ -210,7 +225,8 @@ impl Appearance {
                 if aurora {
                     w.noninteractive.fg_stroke.color = color([207, 213, 235]);
                     v.panel_fill = color(base).gamma_multiply(0.57);
-                    v.menu_corner_radius = egui::CornerRadius::same(9);
+                    v.window_fill = Color32::from_rgba_unmultiplied(22, 25, 48, 235);
+                    v.menu_corner_radius = egui::CornerRadius::same(10);
                     v.window_stroke = egui::Stroke::new(1.0, color([123, 105, 204]));
                     w.open.bg_stroke = glow;
                     w.hovered.weak_bg_fill = color([54, 52, 101]);
@@ -272,6 +288,17 @@ impl Appearance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aurora_motion_round_trip() {
+        for motion in [Motion::Off, Motion::Reduced, Motion::Full] {
+            let look = Appearance { modern: false, game_theme: Some(GameTheme::Aurora), motion, ..Default::default() };
+            let saved = serde_json::to_string(&look).unwrap();
+            let loaded: Appearance = serde_json::from_str(&saved).unwrap();
+            assert!(look == loaded);
+            assert_eq!(loaded.style(Theme::Dark).animation_time == 0.0, motion == Motion::Off);
+        }
+    }
 
     #[test]
     fn theme_settings_round_trip() {

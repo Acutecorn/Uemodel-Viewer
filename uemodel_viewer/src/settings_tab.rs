@@ -196,6 +196,15 @@ impl SettingsTab {
             });
             (look.modern, look.game_theme) = choice;
             ui.end_row();
+            if look.game_theme == Some(GameTheme::Aurora) {
+                ui.label("Animation quality");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut look.motion, appearance::Motion::Off, "Off");
+                    ui.selectable_value(&mut look.motion, appearance::Motion::Reduced, "Reduced");
+                    ui.selectable_value(&mut look.motion, appearance::Motion::Full, "Full");
+                });
+                ui.end_row();
+            }
             ui.label("Font size");
             ui.horizontal(|ui| {
                 if ui.button(" − ").clicked() {

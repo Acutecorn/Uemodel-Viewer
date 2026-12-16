@@ -91,6 +91,10 @@ const IRIS: Color32 = Color32::from_rgb(165, 140, 255);
 
 /// Fade in popup contents without moving their click targets.
 pub fn aurora_menu(ui: &mut Ui) {
+    let duration = ui.style().animation_time;
+    if duration == 0.0 {
+        return;
+    }
     let id = ui.id().with("aurora_open");
     let pass = ui.ctx().cumulative_pass_nr();
     let now = ui.input(|i| i.time);
@@ -101,19 +105,46 @@ pub fn aurora_menu(ui: &mut Ui) {
         data.insert_temp(id, (pass, start));
         start
     });
-    let t = ((now - start) / 0.16).clamp(0.0, 1.0) as f32;
+    let t = ((now - start) as f32 / (duration * 0.75)).clamp(0.0, 1.0);
     if t < 1.0 {
-        ui.multiply_opacity(1.0 - 0.7 * (1.0 - t).powi(2));
+        let ease = 1.0 - (1.0 - t).powi(3);
+        if duration > 0.1 {
+            let mut clip = ui.clip_rect();
+            clip.min.y = clip.min.y.max(ui.min_rect().top() + 10.0 * (1.0 - ease));
+            ui.set_clip_rect(clip);
+        }
+        ui.multiply_opacity(0.3 + 0.7 * ease);
         ui.ctx().request_repaint();
     }
 }
 
 pub fn aurora_rail(ui: &Ui, bar: Rect, span: f32, active: usize) {
     let p = ui.painter();
-    let slot = ui.ctx().animate_value_with_time(ui.id().with("aurora_tab"), active as f32, 0.22);
+    let duration = ui.style().animation_time;
+    let slot = if duration > 0.1 {
+        ui.ctx().animate_value_with_time(ui.id().with("aurora_tab"), active as f32, duration)
+    } else {
+        active as f32
+    };
     let center = bar.center() + Vec2::new((slot - 1.5) * span / 4.0, 0.0);
     let pill = Rect::from_center_size(center, Vec2::new(span / 4.0 - 6.0, 38.0));
+    let distance = (active as f32 - slot).clamp(-1.0, 1.0);
+    if distance.abs() > 0.01 {
+        for i in 1..=5 {
+            let offset = Vec2::new(-distance * i as f32 * span * 0.012, 0.0);
+            p.rect_filled(pill.translate(offset), 12.0, IRIS.gamma_multiply(0.10));
+        }
+    }
     p.rect_filled(pill, 12.0, Color32::from_rgb(49, 47, 88));
+    let mut gradient = egui::Mesh::default();
+    let band = pill.shrink(3.0);
+    for (x, color) in [(band.left() + 4.0, IRIS), (band.right() - 4.0, MINT)] {
+        gradient.colored_vertex(Pos2::new(x, band.top() + 3.0), color.gamma_multiply(0.06));
+        gradient.colored_vertex(Pos2::new(x, band.bottom() - 3.0), color.gamma_multiply(0.25));
+    }
+    gradient.add_triangle(0, 1, 2);
+    gradient.add_triangle(2, 1, 3);
+    p.add(Shape::mesh(gradient));
     p.rect_stroke(pill, 12.0, Stroke::new(1.0, IRIS), egui::StrokeKind::Inside);
     let star = pill.center_bottom();
     for (r, alpha) in [(9.0, 18), (5.0, 55), (2.5, 255)] {
@@ -124,20 +155,45 @@ pub fn aurora_rail(ui: &Ui, bar: Rect, span: f32, active: usize) {
 /// Keep the text stationary while the selection sweeps across the row.
 pub fn aurora_row(response: &egui::Response, rect: Rect, selected: bool, key: &str) -> Shape {
     let id = egui::Id::new(("aurora_file", key));
-    let hover = response.ctx.animate_bool_with_time(id.with("hover"), response.hovered(), 0.12);
-    let t = response.ctx.animate_bool_with_time(id, selected, 0.28);
+    let duration = response.ctx.style().animation_time;
+    let (hover, t) = if duration > 0.0 {
+        (response.ctx.animate_bool_with_time(id.with("hover"), response.hovered(), duration * 0.5),
+         response.ctx.animate_bool_with_time(id, selected, duration))
+    } else {
+        (if response.hovered() { 1.0 } else { 0.0 }, if selected { 1.0 } else { 0.0 })
+    };
     let mut layers = vec![Shape::rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(47, 53, 90, (62.0 + hover * 90.0) as u8))];
+    if hover > 0.0 {
+        layers.push(Shape::rect_stroke(rect, 7.0, Stroke::new(1.0, MINT.gamma_multiply(0.55 * hover)), egui::StrokeKind::Inside));
+    }
     if t > 0.0 {
-        layers.push(Shape::rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(75, 57, 143, (168.0 * t) as u8)));
+        layers.push(Shape::rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(75, 57, 143, (158.0 * t) as u8)));
         let mut band = rect;
-        band.max.x = band.min.x + band.width() * t;
-        layers.push(Shape::rect_filled(band, 7.0, Color32::from_rgba_unmultiplied(42, 135, 150, 70)));
-        if selected && t < 1.0 {
-            layers.push(Shape::line_segment([band.right_top(), band.right_bottom()], Stroke::new(2.0, MINT)));
+        let sweep = selected && duration > 0.1 && t < 1.0;
+        if sweep {
+            band.max.x = band.min.x + band.width() * t;
+        }
+        layers.push(Shape::rect_filled(band, 7.0, Color32::from_rgba_unmultiplied(42, 135, 150, (70.0 * t) as u8)));
+        if sweep {
+            let x = band.right();
+            let mut shine = egui::Mesh::default();
+            for offset in [-58.0, 0.0, 24.0] {
+                let color = if offset == 0.0 { MINT.gamma_multiply(0.36) } else { Color32::TRANSPARENT };
+                let edge = (x + offset).clamp(rect.left(), rect.right());
+                shine.colored_vertex(Pos2::new((edge + 9.0).min(rect.right()), rect.top()), color);
+                shine.colored_vertex(Pos2::new(edge, rect.bottom()), color);
+            }
+            for i in [0, 2] {
+                shine.add_triangle(i, i + 1, i + 2);
+                shine.add_triangle(i + 2, i + 1, i + 3);
+            }
+            layers.push(Shape::mesh(shine));
         }
     }
     if selected {
-        layers.push(Shape::rect_stroke(rect, 7.0, Stroke::new(1.0, IRIS), egui::StrokeKind::Inside));
+        for (width, strength) in [(5.0, 0.10), (2.5, 0.22), (1.0, 0.90)] {
+            layers.push(Shape::rect_stroke(rect, 7.0, Stroke::new(width, IRIS.gamma_multiply(strength)), egui::StrokeKind::Inside));
+        }
         layers.push(Shape::rect_filled(Rect::from_center_size(rect.left_center(), Vec2::new(4.0, rect.height() * 0.62)), 2.0, MINT));
     }
     Shape::Vec(layers)
