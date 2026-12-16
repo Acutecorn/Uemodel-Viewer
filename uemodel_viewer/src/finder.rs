@@ -518,17 +518,17 @@ impl Finder {
         let total = self.folders.len();
         let shown = self.folders.iter().filter(|f| !self.hidden_folders.contains(*f)).count();
         let text = if shown == total { format!("All ({total})") } else { format!("{shown} of {total}") };
-        let menu = egui::ComboBox::from_id_salt("folder_filter")
+        let menu = crate::aurora::combo(ui, egui::ComboBox::from_id_salt("folder_filter"))
             .selected_text(text)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .height(400.0);
         let response = menu.show_ui(ui, |ui| {
             if aurora { theme::aurora_menu(ui); }
             ui.horizontal(|ui| {
-                if ui.button("Select all").clicked() {
+                if crate::aurora::button(ui, true, "Select all").clicked() {
                     self.hidden_folders.clear();
                 }
-                if ui.button("Select none").clicked() {
+                if crate::aurora::button(ui, true, "Select none").clicked() {
                     self.hidden_folders = self.folders.iter().cloned().collect();
                 }
             });
@@ -542,7 +542,7 @@ impl Finder {
             let mut solo = None;
             for folder in &self.folders {
                 let mut on = !self.hidden_folders.contains(folder);
-                if ui.checkbox(&mut on, folder).changed() {
+                if crate::aurora::switch(ui, &mut on, folder).changed() {
                     if all_shown {
                         solo = Some(folder.clone());
                     } else if on {
@@ -676,13 +676,15 @@ impl Finder {
             toolbar = toolbar.inner_margin(egui::Margin { left: pad, right: 12, top: pad, bottom: 10 });
         }
         egui::TopBottomPanel::top("finder_toolbar").frame(toolbar).show(ctx, |ui| {
+            crate::aurora::entrance(ui, 0.0);
+            crate::aurora::glass(ui);
             theme::align_toolbar(ui);
             let scanning = self.receiver.is_some();
             let shown = self.visible().len();
             if let Some(game) = game {
                 ui.horizontal(|ui| {
                     let title = if aurora {
-                        egui::RichText::new("Files").color(ui.visuals().selection.stroke.color)
+                        egui::RichText::new("F I L E S").color(ui.visuals().selection.stroke.color)
                     } else if stellar {
                         egui::RichText::new("Files").color(egui::Color32::from_rgb(232, 156, 79))
                     } else if game == crate::appearance::GameTheme::Original {
@@ -699,17 +701,17 @@ impl Finder {
                 if theme::primary(ui, !scanning, "Choose folder…").clicked() {
                     self.choose_root();
                 }
-                if ui.add_enabled(self.root.is_some() && !scanning, egui::Button::new("Rescan")).clicked() {
+                if crate::aurora::button(ui, self.root.is_some() && !scanning, "Rescan").clicked() {
                     if let Some(root) = self.root.clone() {
                         self.scan(root);
                     }
                 }
-                if ui.add_enabled(shown > 0, egui::Button::new("Export CSV…")).clicked() {
+                if crate::aurora::button(ui, shown > 0, "Export CSV…").clicked() {
                     self.export_csv();
                 }
                 ui.separator();
                 ui.label("Format:");
-                egui::ComboBox::from_id_salt("format").selected_text(self.format.label()).show_ui(ui, |ui| {
+                crate::aurora::combo(ui, egui::ComboBox::from_id_salt("format")).selected_text(self.format.label()).show_ui(ui, |ui| {
                     if aurora { theme::aurora_menu(ui); }
                     for format in Format::options(self.re.show_in_files) {
                         ui.selectable_value(&mut self.format, format, format.label());
@@ -718,17 +720,17 @@ impl Finder {
                 if self.format == Format::ReEngine {
                     ui.label("RE Engine:");
                     let selected = self.game_filter.clone().unwrap_or_else(|| "All games".to_owned());
-                    egui::ComboBox::from_id_salt("re_game").selected_text(selected).show_ui(ui, |ui| {
+                    crate::aurora::combo(ui, egui::ComboBox::from_id_salt("re_game")).selected_text(selected).show_ui(ui, |ui| {
                         if aurora { theme::aurora_menu(ui); }
                         ui.selectable_value(&mut self.game_filter, None, "All games");
                         for game in &self.found_games {
                             ui.selectable_value(&mut self.game_filter, Some(game.clone()), game);
                         }
                     });
-                    ui.checkbox(&mut self.characters_only, "Characters only")
+                    crate::aurora::switch(ui, &mut self.characters_only, "Characters only")
                         .on_hover_text("Hide stages, props, weapons and items. Characters are recognized by the folders and names RE Engine games use.");
                 }
-                if ui.checkbox(&mut self.preview, "Preview").changed() {
+                if crate::aurora::switch(ui, &mut self.preview, "Preview").changed() {
                     let selected = self.selected_path().filter(|_| self.preview);
                     self.pending_preview = selected.map(|p| (p, Instant::now()));
                 }
@@ -749,7 +751,7 @@ impl Finder {
                     .margin(egui::vec2(8.0, 0.0)).vertical_align(egui::Align::Center)
                     .min_size(egui::vec2(0.0, ui.spacing().interact_size.y));
                 ui.add(search);
-                if ui.add_enabled(!self.query.is_empty(), egui::Button::new("✖")).on_hover_text("Clear the search").clicked() {
+                if crate::aurora::button(ui, !self.query.is_empty(), "✖").on_hover_text("Clear the search").clicked() {
                     self.query.clear();
                 }
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
@@ -762,7 +764,7 @@ impl Finder {
                 // order can always be changed here too.
                 ui.label("Sort by:");
                 let mut sort = None;
-                egui::ComboBox::from_id_salt("sort_by").selected_text(COLUMNS.iter().find(|c| c.0 == self.sort_column).map_or("", |c| c.1)).show_ui(ui, |ui| {
+                crate::aurora::combo(ui, egui::ComboBox::from_id_salt("sort_by")).selected_text(COLUMNS.iter().find(|c| c.0 == self.sort_column).map_or("", |c| c.1)).show_ui(ui, |ui| {
                     if aurora { theme::aurora_menu(ui); }
                     for (column, label) in COLUMNS {
                         if ui.selectable_label(self.sort_column == column, label).clicked() {
@@ -780,13 +782,13 @@ impl Finder {
                     self.refresh_sort();
                 }
                 ui.separator();
-                ui.checkbox(&mut self.favorites_only, if stellar { "Favorites only" } else { "★ Favorites only" });
+                crate::aurora::switch(ui, &mut self.favorites_only, if stellar { "Favorites only" } else { "★ Favorites only" });
                 let tags = self.library.all_tags();
                 if self.tag_filter.as_ref().is_some_and(|t| !tags.contains(t)) {
                     self.tag_filter = None;
                 }
                 ui.label("Tag:");
-                egui::ComboBox::from_id_salt("tag_filter").selected_text(self.tag_filter.as_deref().unwrap_or("Any")).show_ui(ui, |ui| {
+                crate::aurora::combo(ui, egui::ComboBox::from_id_salt("tag_filter")).selected_text(self.tag_filter.as_deref().unwrap_or("Any")).show_ui(ui, |ui| {
                     if aurora { theme::aurora_menu(ui); }
                     ui.selectable_value(&mut self.tag_filter, None, "Any");
                     for tag in tags {
@@ -816,24 +818,26 @@ impl Finder {
             footer = footer.inner_margin(egui::Margin { left: pad, right: 12, top: 10, bottom: pad });
         }
         egui::TopBottomPanel::bottom("finder_actions").frame(footer).show(ctx, |ui| {
+            crate::aurora::entrance(ui, 0.1);
+            crate::aurora::glass(ui);
             let selected = self.selected_path();
             let picked = self.picked_paths(&visible);
             ui.horizontal_wrapped(|ui| {
                 let enabled = selected.is_some();
-                if ui.add_enabled(enabled, egui::Button::new("Open in viewer")).clicked() {
+                if crate::aurora::button(ui, enabled, "Open in viewer").clicked() {
                     action = Some(Action::Open(picked.clone()));
                 }
-                let add = ui.add_enabled(enabled, egui::Button::new("Add to viewer"));
+                let add = crate::aurora::button(ui, enabled, "Add to viewer");
                 if add.on_hover_text("Show together with what the viewer has").clicked() {
                     action = Some(Action::Add(picked.clone()));
                 }
                 if theme::primary(ui, enabled, "Send to Blender").clicked() {
                     action = Some(Action::SendToBlender(picked.clone()));
                 }
-                if ui.add_enabled(enabled, egui::Button::new("Open file location")).clicked() {
+                if crate::aurora::button(ui, enabled, "Open file location").clicked() {
                     action = selected.clone().map(Action::ShowLocation);
                 }
-                if ui.add_enabled(enabled, egui::Button::new("Copy path")).clicked() {
+                if crate::aurora::button(ui, enabled, "Copy path").clicked() {
                     action = Some(Action::CopyPath(picked.clone()));
                 }
                 ui.separator();
@@ -862,6 +866,8 @@ impl Finder {
             list = list.inner_margin(egui::Margin { left: pad, right: 12, top: 4, bottom: 4 });
         }
         egui::CentralPanel::default().frame(list).show(ctx, |ui| {
+            crate::aurora::entrance(ui, 0.05);
+            crate::aurora::glass(ui);
             theme::tag(ui, &format!("Models · {}", self.visible().len()));
             let mut clicked_sort = None;
             // Tags may just have changed.
@@ -967,8 +973,11 @@ impl Finder {
                     }
                     let painter = body.ui_mut().painter().clone();
                     let half_gap = body.ui_mut().spacing().item_spacing * 0.5;
+                    let moving = aurora_rows && self.picked.len() == 1;
+                    let marker = moving.then(|| painter.add(egui::Shape::Noop));
                     body.rows(row_height, visible.len(), |mut row| {
-                        let index = visible[row.index()];
+                        let position = row.index();
+                        let index = visible[position];
                         let item = &self.results[index];
                         let favorite = self.is_favorite(index);
                         let selected = self.picked.contains(&index);
@@ -994,7 +1003,14 @@ impl Finder {
                         if !stellar {
                             row.col(|ui| {
                                 cells = ui.max_rect();
-                                let star = egui::RichText::new(if favorite { "★" } else { "☆" });
+                                let mut star = egui::RichText::new(if favorite { "★" } else { "☆" });
+                                if aurora {
+                                    let duration = ui.style().animation_time;
+                                    let t = if duration > 0.1 {
+                                        ctx.animate_bool_with_time(egui::Id::new(("favorite", &item.key)), favorite, 0.24)
+                                    } else { 0.0 };
+                                    star = star.size(look.font_size * (1.15 + 1.6 * t * (1.0 - t)));
+                                }
                                 let star = if themed && favorite { star.color(ui.visuals().selection.stroke.color) } else { star };
                                 if ui.add(egui::Button::new(star).frame(false)).on_hover_text("Favorite (S)").clicked() {
                                     action = Some(Action::ToggleFavorite(index));
@@ -1008,7 +1024,12 @@ impl Finder {
                             }
                             text(ui, item.name.clone());
                         });
-                        row.col(|ui| text(ui, item.path.display().to_string()));
+                        row.col(|ui| {
+                            if aurora_rows {
+                                ui.style_mut().override_font_id = Some(egui::FontId::monospace(look.font_size * 0.88));
+                            }
+                            text(ui, item.path.display().to_string());
+                        });
                         row.col(|ui| {
                             cells = cells.union(ui.max_rect());
                             text(ui, self.tags(index).join(", "));
@@ -1025,6 +1046,12 @@ impl Finder {
                             // Match egui_extras' gapless cell fill, clipped to the scrolling body.
                             let r = cells.expand2(half_gap);
                             let visuals = &response.ctx.style().visuals;
+                            if let Some(layer) = marker.filter(|_| selected) {
+                                let slot = crate::aurora::travel(ctx, "aurora_selection", position as f32, 7.0);
+                                let offset = (slot - position as f32) * (row_height + 2.0 * half_gap.y);
+                                let band = r.shrink2(egui::vec2(4.0, 3.0)).translate(egui::vec2(0.0, offset));
+                                painter.set(layer, egui::Shape::rect_filled(band, 7.0, egui::Color32::from_rgb(44, 75, 99)));
+                            }
                             if let Some(layer) = background {
                                 let shape = if aurora_rows {
                                     theme::aurora_row(&response, r.shrink2(egui::vec2(4.0, 3.0)), selected, &item.key)

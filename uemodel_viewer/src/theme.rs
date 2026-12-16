@@ -95,6 +95,7 @@ pub fn aurora_menu(ui: &mut Ui) {
     if duration == 0.0 {
         return;
     }
+    crate::aurora::glass(ui);
     let id = ui.id().with("aurora_open");
     let pass = ui.ctx().cumulative_pass_nr();
     let now = ui.input(|i| i.time);
@@ -120,12 +121,7 @@ pub fn aurora_menu(ui: &mut Ui) {
 
 pub fn aurora_rail(ui: &Ui, bar: Rect, span: f32, active: usize) {
     let p = ui.painter();
-    let duration = ui.style().animation_time;
-    let slot = if duration > 0.1 {
-        ui.ctx().animate_value_with_time(ui.id().with("aurora_tab"), active as f32, duration)
-    } else {
-        active as f32
-    };
+    let slot = crate::aurora::travel(ui.ctx(), "aurora_tab", active as f32, 3.0);
     let center = bar.center() + Vec2::new((slot - 1.5) * span / 4.0, 0.0);
     let pill = Rect::from_center_size(center, Vec2::new(span / 4.0 - 6.0, 38.0));
     let distance = (active as f32 - slot).clamp(-1.0, 1.0);
@@ -329,6 +325,9 @@ pub fn align_toolbar(ui: &mut Ui) {
 
 /// A button in the accent color, for the one thing a panel is mostly about.
 pub fn primary(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
+    if crate::aurora::enabled(ui) {
+        return crate::aurora::button(ui, enabled, text);
+    }
     let button = egui::Button::new(egui::RichText::new(text).strong());
     if !is_modern(ui.ctx()) {
         return ui.add_enabled(enabled, egui::Button::new(text));

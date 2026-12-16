@@ -180,6 +180,15 @@ impl Appearance {
             let stellar = game == GameTheme::StellarBlade;
             let aurora = game == GameTheme::Aurora;
             if aurora {
+                style.spacing.scroll.floating = true;
+                style.spacing.scroll.floating_width = 3.0;
+                style.spacing.scroll.bar_width = 10.0;
+                style.spacing.scroll.floating_allocated_width = 4.0;
+                style.spacing.scroll.foreground_color = true;
+                style.spacing.scroll.dormant_handle_opacity = 0.38;
+                style.spacing.scroll.active_handle_opacity = 0.82;
+                style.spacing.scroll.interact_handle_opacity = 1.0;
+                style.spacing.slider_rail_height = 5.0;
                 style.animation_time = match self.motion {
                     Motion::Off => 0.0,
                     Motion::Reduced => 0.09,
@@ -226,6 +235,8 @@ impl Appearance {
                     w.noninteractive.fg_stroke.color = color([207, 213, 235]);
                     v.panel_fill = color(base).gamma_multiply(0.57);
                     v.window_fill = Color32::from_rgba_unmultiplied(22, 25, 48, 235);
+                    v.slider_trailing_fill = true;
+                    v.faint_bg_color = Color32::from_rgba_unmultiplied(31, 33, 63, 168);
                     v.menu_corner_radius = egui::CornerRadius::same(10);
                     v.window_stroke = egui::Stroke::new(1.0, color([123, 105, 204]));
                     w.open.bg_stroke = glow;

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appearance;
+mod aurora;
 mod assets;
 mod associate;
 mod blender_addon;
@@ -731,14 +732,16 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        aurora::entrance(ui, 0.0);
+        aurora::glass(ui);
         theme::align_toolbar(ui);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open model").on_hover_text("Replace what is shown. Several files can be picked.").clicked() {
+            if crate::aurora::button(ui, true, "Open model").on_hover_text("Replace what is shown. Several files can be picked.").clicked() {
                 if let Some(paths) = Self::choose_files() {
                     self.open(&paths);
                 }
             }
-            if ui.button("Add parts").on_hover_text("Show more files together with these").clicked() {
+            if crate::aurora::button(ui, true, "Add parts").on_hover_text("Show more files together with these").clicked() {
                 if let Some(paths) = Self::choose_files() {
                     self.add(&paths);
                 }
@@ -759,11 +762,11 @@ impl App {
             }
             let shown = self.scene.parts.iter().filter(|p| p.visible).count();
             let label = if shown > 1 { format!("Send {shown} parts to Blender") } else { "Send to Blender".to_owned() };
-            if ui.add_enabled(shown > 0 && self.blender.is_none(), egui::Button::new(label)).clicked() {
+            if aurora::button(ui, shown > 0 && self.blender.is_none(), &label).clicked() {
                 self.send_scene(ui.ctx());
             }
             ui.separator();
-            egui::ComboBox::from_id_salt("shading")
+            crate::aurora::combo(ui, egui::ComboBox::from_id_salt("shading"))
                 .selected_text(self.options.shading.label())
                 .show_ui(ui, |ui| {
                     if self.settings.settings.appearance.game_theme == Some(appearance::GameTheme::Aurora) {
@@ -774,21 +777,21 @@ impl App {
                     }
                 });
             let o = &mut self.options;
-            ui.checkbox(&mut o.wireframe, "Wireframe");
-            ui.checkbox(&mut o.normal_maps, "Normal maps");
-            ui.checkbox(&mut o.packed_maps, "ORM maps");
-            ui.checkbox(&mut o.cull_backfaces, "Cull backfaces");
-            ui.checkbox(&mut o.grid, "Grid");
-            ui.checkbox(&mut o.skeleton, "Skeleton");
-            ui.checkbox(&mut self.show_bone_names, "Bone names");
+            crate::aurora::switch(ui, &mut o.wireframe, "Wireframe");
+            crate::aurora::switch(ui, &mut o.normal_maps, "Normal maps");
+            crate::aurora::switch(ui, &mut o.packed_maps, "ORM maps");
+            crate::aurora::switch(ui, &mut o.cull_backfaces, "Cull backfaces");
+            crate::aurora::switch(ui, &mut o.grid, "Grid");
+            crate::aurora::switch(ui, &mut o.skeleton, "Skeleton");
+            crate::aurora::switch(ui, &mut self.show_bone_names, "Bone names");
             let on = self.settings.settings.bones.enabled;
             let mut rename = on;
             let hover = "Rename Bip001-L-… / Bip001-R-… bones to …​.L / …​.R, in the names shown here and in Blender. The prefixes are in Settings.";
-            ui.checkbox(&mut rename, "Rename for mirroring (.L/.R)").on_hover_text(hover);
+            crate::aurora::switch(ui, &mut rename, "Rename for mirroring (.L/.R)").on_hover_text(hover);
             if rename {
                 let mut align = self.settings.settings.bones.align_axes;
                 let hover = "In Blender, rotate the right side's bones to mirror the left's, so X mirror posing also mirrors the Y and Z rotations. The mesh does not move, but the bones' axes change.";
-                if ui.checkbox(&mut align, "Match left/right axes").on_hover_text(hover).changed() {
+                if crate::aurora::switch(ui, &mut align, "Match left/right axes").on_hover_text(hover).changed() {
                     self.settings.settings.bones.align_axes = align;
                     self.settings.save();
                 }
@@ -797,7 +800,7 @@ impl App {
                 self.settings.settings.bones.enabled = rename;
                 self.settings.save();
             }
-            if ui.button("Reset view (F)").clicked() {
+            if crate::aurora::button(ui, true, "Reset view (F)").clicked() {
                 self.scene.fit_requested = true;
             }
         });
@@ -807,7 +810,7 @@ impl App {
     fn part_list(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading(format!("Parts ({})", self.scene.parts.len()));
-            if ui.button("Show all").clicked() {
+            if crate::aurora::button(ui, true, "Show all").clicked() {
                 self.scene.parts.iter_mut().for_each(|p| p.visible = true);
                 self.scene.refresh();
             }
@@ -816,7 +819,7 @@ impl App {
         let mut changed = false;
         for (i, part) in self.scene.parts.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut part.visible, "").on_hover_text("Show or hide. Hidden parts are not sent.").changed();
+                changed |= crate::aurora::switch(ui, &mut part.visible, "").on_hover_text("Show or hide. Hidden parts are not sent.").changed();
                 if ui.button("✖").on_hover_text("Remove from the viewer").clicked() {
                     remove = Some(i);
                 }
@@ -848,7 +851,7 @@ impl App {
             ui.add_space(4.0);
             match self.scene.skeleton(&shown) {
                 Ok(merged) => {
-                    ui.checkbox(&mut self.merge_skeletons, "Merge skeletons")
+                    crate::aurora::switch(ui, &mut self.merge_skeletons, "Merge skeletons")
                         .on_hover_text("In Blender, give all the parts one armature");
                     ui.small(format!("Skeletons match: {} bones together, {} shared.", merged.bones, merged.shared));
                     if merged.moved > 0 {
@@ -868,6 +871,7 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
+        aurora::entrance(ui, 0.055);
         if self.scene.parts.len() > 1 {
             self.part_list(ui);
         }
@@ -883,7 +887,7 @@ impl App {
         ui.separator();
 
         if model.lods.len() > 1 {
-            egui::ComboBox::from_label("Level of detail")
+            crate::aurora::combo(ui, egui::ComboBox::from_label("Level of detail"))
                 .selected_text(&model.lods[asset.lod].name)
                 .show_ui(ui, |ui| {
                     for (i, lod) in model.lods.iter().enumerate() {
@@ -901,7 +905,7 @@ impl App {
             let i = asset.slot_index(&section.material);
             ui.horizontal(|ui| {
                 let slot = &mut asset.slots[i];
-                ui.checkbox(&mut slot.visible, "").on_hover_text("Show or hide");
+                crate::aurora::switch(ui, &mut slot.visible, "").on_hover_text("Show or hide");
                 let [r, g, b] = palette(first_slot + i).map(|c| (c * 255.0) as u8);
                 ui.colored_label(egui::Color32::from_rgb(r, g, b), "■");
                 if ui.selectable_label(asset.selected == i, &slot.name).clicked() {
@@ -938,7 +942,7 @@ impl App {
                 ui.horizontal(|ui| channel_picker(ui, "Metallic", &mut slot.channels.metallic));
             });
         }
-        ui.checkbox(&mut slot.alpha_cutout, "Alpha cutout").on_hover_text("Hide pixels where the color texture is transparent");
+        crate::aurora::switch(ui, &mut slot.alpha_cutout, "Alpha cutout").on_hover_text("Hide pixels where the color texture is transparent");
 
         if let Some(material) = &slot.material {
             egui::CollapsingHeader::new(format!("Texture parameters ({})", material.textures.len())).show(ui, |ui| {
@@ -1070,7 +1074,7 @@ fn material_panel(ctx: &egui::Context, frame: egui::Frame, contents: impl FnOnce
 fn channel_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<u8>) {
     const NAMES: [&str; 4] = ["R", "G", "B", "A"];
     ui.label(label);
-    egui::ComboBox::from_id_salt(label)
+    crate::aurora::combo(ui, egui::ComboBox::from_id_salt(label))
         .width(30.0)
         .selected_text(current.map_or("-", |c| NAMES[usize::from(c)]))
         .show_ui(ui, |ui| {
@@ -1094,7 +1098,7 @@ fn texture_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<PathBuf>,
         let browse = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
         let width = (ui.available_width() - browse).max(40.0);
         ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
-            egui::ComboBox::from_id_salt(label)
+            crate::aurora::combo(ui, egui::ComboBox::from_id_salt(label))
                 .width(width)
                 .truncate()
                 .selected_text(current.as_deref().map(file_name).unwrap_or_else(|| "None".into()))
@@ -1135,6 +1139,7 @@ impl eframe::App for App {
         let appearance = self.settings.settings.appearance;
         let modern = appearance.modern && appearance.game_theme.is_none();
         theme::set(ctx, modern);
+        aurora::begin(ctx, appearance.game_theme == Some(appearance::GameTheme::Aurora), self.tab.key());
         let parts = self.scene.parts.len();
         if modern {
             egui::SidePanel::left("nav")

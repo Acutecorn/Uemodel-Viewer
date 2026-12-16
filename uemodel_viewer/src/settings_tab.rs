@@ -89,7 +89,7 @@ impl SettingsTab {
             let root = crate::cache::root();
             let mut enabled = self.settings.persistent_cache;
             let mut changed = false;
-            if ui.checkbox(&mut enabled, "Enable persistent disk cache").changed() {
+            if crate::aurora::switch(ui, &mut enabled, "Enable persistent disk cache").changed() {
                 if !enabled || rfd::MessageDialog::new()
                     .set_level(rfd::MessageLevel::Warning)
                     .set_title("Enable persistent disk cache?")
@@ -103,7 +103,7 @@ impl SettingsTab {
             }
             if self.settings.persistent_cache {
                 for (label, disk) in [("Model decoding", &mut self.settings.disk_models), ("Texture decoding", &mut self.settings.disk_textures)] {
-                    egui::ComboBox::from_label(label).selected_text(if *disk { "Disk" } else { "RAM" }).show_ui(ui, |ui| {
+                    crate::aurora::combo(ui, egui::ComboBox::from_label(label)).selected_text(if *disk { "Disk" } else { "RAM" }).show_ui(ui, |ui| {
                         changed |= ui.selectable_value(disk, false, "RAM").changed();
                         changed |= ui.selectable_value(disk, true, "Disk").changed();
                     });
@@ -117,7 +117,7 @@ impl SettingsTab {
                 }
                 ui.horizontal(|ui| {
                     ui.label(format!("Cache size  {:.2} MiB", self.cache_size.unwrap().1 as f64 / 1048576.0));
-                    if ui.add_enabled(!importing, egui::Button::new("Clear cache")).on_disabled_hover_text("Waiting for Blender").clicked() {
+                    if crate::aurora::button(ui, !importing, "Clear cache").on_disabled_hover_text("Waiting for Blender").clicked() {
                         self.message = Some(crate::cache::clear().map(|_| "Cache cleared.".to_owned()).map_err(|e| e.to_string()));
                         self.cache_size = None;
                     }
@@ -145,7 +145,7 @@ impl SettingsTab {
                         self.message = Some(Err("FModel's export folder was not found. Choose it by hand.".to_owned()));
                     }
                 }
-                if ui.add_enabled(self.settings.default_folder.is_some(), egui::Button::new("Clear")).clicked() {
+                if crate::aurora::button(ui, self.settings.default_folder.is_some(), "Clear").clicked() {
                     self.set_folder(None);
                 }
             });
@@ -182,11 +182,11 @@ impl SettingsTab {
                 ("RE4 Remake", false, Some(GameTheme::Remake)),
                 ("RE4 Original", false, Some(GameTheme::Original)),
                 ("Stellar Blade", false, Some(GameTheme::StellarBlade)),
-                ("Aurora", false, Some(GameTheme::Aurora)),
+                ("Aurora 2.0", false, Some(GameTheme::Aurora)),
             ];
             let mut choice = (look.modern && look.game_theme.is_none(), look.game_theme);
             let current = themes.iter().find(|(_, modern, game)| (*modern, *game) == choice).unwrap();
-            egui::ComboBox::from_id_salt("theme").selected_text(current.0).show_ui(ui, |ui| {
+            crate::aurora::combo(ui, egui::ComboBox::from_id_salt("theme")).selected_text(current.0).show_ui(ui, |ui| {
                 if look.game_theme == Some(GameTheme::Aurora) {
                     crate::theme::aurora_menu(ui);
                 }
@@ -206,16 +206,20 @@ impl SettingsTab {
                 ui.end_row();
             }
             ui.label("Font size");
-            ui.horizontal(|ui| {
-                if ui.button(" − ").clicked() {
-                    look.font_size -= 1.0;
-                }
-                ui.label(format!("{:.0}", look.font_size));
-                if ui.button(" + ").clicked() {
-                    look.font_size += 1.0;
-                }
-                look.font_size = look.font_size.clamp(*appearance::FONT_SIZES.start(), *appearance::FONT_SIZES.end());
-            });
+            if look.game_theme == Some(GameTheme::Aurora) {
+                ui.add(egui::Slider::new(&mut look.font_size, appearance::FONT_SIZES).step_by(1.0).suffix(" pt"));
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button(" − ").clicked() {
+                        look.font_size -= 1.0;
+                    }
+                    ui.label(format!("{:.0}", look.font_size));
+                    if ui.button(" + ").clicked() {
+                        look.font_size += 1.0;
+                    }
+                    look.font_size = look.font_size.clamp(*appearance::FONT_SIZES.start(), *appearance::FONT_SIZES.end());
+                });
+            }
             ui.end_row();
             color_row(ui, "Font color", &mut look.text, visuals.text_color());
             color_row(ui, "App color", &mut look.background, visuals.panel_fill);
@@ -224,7 +228,7 @@ impl SettingsTab {
         if look.text_is_unreadable(&visuals) {
             ui.label("The font color is too close to the app color, so it is not being used.");
         }
-        if ui.button("Reset appearance").clicked() {
+        if crate::aurora::button(ui, true, "Reset appearance").clicked() {
             *look = Appearance { modern: look.modern, game_theme: look.game_theme, ..Appearance::default() };
         }
 
@@ -242,7 +246,7 @@ impl SettingsTab {
         note(ui, "Bones that start with one of these are renamed the way Blender wants for mirroring: Bip001-L-Hand becomes Hand.L, and Bip001-R-Hand becomes Hand.R.");
         let before = self.settings.bones.clone();
         let naming = &mut self.settings.bones;
-        ui.checkbox(&mut naming.enabled, "Rename bones (also switched in the 3D Viewer toolbar)");
+        crate::aurora::switch(ui, &mut naming.enabled, "Rename bones (also switched in the 3D Viewer toolbar)");
         ui.add_enabled(naming.enabled, egui::Checkbox::new(&mut naming.align_axes, "Also match left/right bone axes (Blender)"))
             .on_hover_text("Rotates the right bones to mirror the left ones, so that X mirror posing also mirrors the Y and Z rotations.");
         egui::Grid::new("bone_naming").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
@@ -268,8 +272,7 @@ impl SettingsTab {
 
     fn re_games(&mut self, ui: &mut egui::Ui) {
         note(ui, "When enabled, the Files tab scans the folder you choose for .mesh.NUMBER files. Add extra folders here to include them in every mesh scan. Turn off Characters only to see all meshes.");
-        if ui
-            .checkbox(&mut self.settings.re_engine.show_in_files, "Show RE Engine meshes in the Files tab")
+        if crate::aurora::switch(ui, &mut self.settings.re_engine.show_in_files, "Show RE Engine meshes in the Files tab")
             .on_hover_text("Off at first so the list is not flooded. Turning it on adds an RE Engine menu to the Files tab.")
             .changed()
         {
@@ -441,6 +444,7 @@ fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
         .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            crate::aurora::entrance(ui, (ui.min_rect().top().max(0.0) * 0.00016).min(0.14) as f64);
             ui.label(egui::RichText::new(title).size(20.0).strong().color(visuals.strong_text_color()));
             ui.add_space(4.0);
             ui.separator();
@@ -470,7 +474,7 @@ fn color_row(ui: &mut egui::Ui, label: &str, choice: &mut Option<Rgb>, current: 
         if ui.color_edit_button_srgb(&mut rgb).changed() {
             *choice = Some(rgb);
         }
-        if ui.add_enabled(choice.is_some(), egui::Button::new("Default")).clicked() {
+        if crate::aurora::button(ui, choice.is_some(), "Default").clicked() {
             *choice = None;
         }
     });
