@@ -513,7 +513,7 @@ impl Finder {
     }
 
     /// Which of the root's folders are listed.
-    fn folder_menu(&mut self, ui: &mut egui::Ui) {
+    fn folder_menu(&mut self, ui: &mut egui::Ui, aurora: bool) {
         ui.label("Show folders:");
         let total = self.folders.len();
         let shown = self.folders.iter().filter(|f| !self.hidden_folders.contains(*f)).count();
@@ -523,6 +523,7 @@ impl Finder {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .height(400.0);
         let response = menu.show_ui(ui, |ui| {
+            if aurora { theme::aurora_menu(ui); }
             ui.horizontal(|ui| {
                 if ui.button("Select all").clicked() {
                     self.hidden_folders.clear();
@@ -644,6 +645,8 @@ impl Finder {
         let game = look.game_theme;
         let themed = game.is_some();
         let stellar = game == Some(crate::appearance::GameTheme::StellarBlade);
+        let aurora = game == Some(crate::appearance::GameTheme::Aurora);
+        let aurora_rows = aurora && look.highlight.is_none() && look.background.is_none();
         let silver_rows = game == Some(crate::appearance::GameTheme::Remake) && look.highlight.is_none();
         let pad = if themed { (ctx.available_rect().width() * 0.025).clamp(18.0, 48.0) as i8 } else { 0 };
         let mut preview = Some(preview);
@@ -678,7 +681,9 @@ impl Finder {
             let shown = self.visible().len();
             if let Some(game) = game {
                 ui.horizontal(|ui| {
-                    let title = if stellar {
+                    let title = if aurora {
+                        egui::RichText::new("Files").color(ui.visuals().selection.stroke.color)
+                    } else if stellar {
                         egui::RichText::new("Files").color(egui::Color32::from_rgb(232, 156, 79))
                     } else if game == crate::appearance::GameTheme::Original {
                         egui::RichText::new("Files").family(egui::FontFamily::Name("original".into()))
@@ -705,6 +710,7 @@ impl Finder {
                 ui.separator();
                 ui.label("Format:");
                 egui::ComboBox::from_id_salt("format").selected_text(self.format.label()).show_ui(ui, |ui| {
+                    if aurora { theme::aurora_menu(ui); }
                     for format in Format::options(self.re.show_in_files) {
                         ui.selectable_value(&mut self.format, format, format.label());
                     }
@@ -713,6 +719,7 @@ impl Finder {
                     ui.label("RE Engine:");
                     let selected = self.game_filter.clone().unwrap_or_else(|| "All games".to_owned());
                     egui::ComboBox::from_id_salt("re_game").selected_text(selected).show_ui(ui, |ui| {
+                        if aurora { theme::aurora_menu(ui); }
                         ui.selectable_value(&mut self.game_filter, None, "All games");
                         for game in &self.found_games {
                             ui.selectable_value(&mut self.game_filter, Some(game.clone()), game);
@@ -749,13 +756,14 @@ impl Finder {
                     ui.memory_mut(|m| m.request_focus(search_id));
                 }
                 ui.separator();
-                self.folder_menu(ui);
+                self.folder_menu(ui, aurora);
                 ui.separator();
                 // The date columns are hidden while the preview is open, so the
                 // order can always be changed here too.
                 ui.label("Sort by:");
                 let mut sort = None;
                 egui::ComboBox::from_id_salt("sort_by").selected_text(COLUMNS.iter().find(|c| c.0 == self.sort_column).map_or("", |c| c.1)).show_ui(ui, |ui| {
+                    if aurora { theme::aurora_menu(ui); }
                     for (column, label) in COLUMNS {
                         if ui.selectable_label(self.sort_column == column, label).clicked() {
                             sort = Some((column, self.sort_ascending));
@@ -779,6 +787,7 @@ impl Finder {
                 }
                 ui.label("Tag:");
                 egui::ComboBox::from_id_salt("tag_filter").selected_text(self.tag_filter.as_deref().unwrap_or("Any")).show_ui(ui, |ui| {
+                    if aurora { theme::aurora_menu(ui); }
                     ui.selectable_value(&mut self.tag_filter, None, "Any");
                     for tag in tags {
                         ui.selectable_value(&mut self.tag_filter, Some(tag.clone()), tag);
@@ -859,7 +868,7 @@ impl Finder {
             let visible = self.visible();
             // Rows grow with the font size.
             let text_height = ui.text_style_height(&egui::TextStyle::Body);
-            let row_height = if stellar { (text_height + 17.0).max(40.0) } else { (text_height + 10.0).max(24.0) };
+            let row_height = if stellar || aurora { (text_height + 17.0).max(40.0) } else { (text_height + 10.0).max(24.0) };
             // Dates make way for the preview.
             let dates = !self.preview;
             let picked = self.picked_paths(&visible);
@@ -964,8 +973,8 @@ impl Finder {
                         let favorite = self.is_favorite(index);
                         let selected = self.picked.contains(&index);
                         // Reserve a layer below the labels until all column bounds are known.
-                        let background = (stellar || silver_rows && selected).then(|| painter.add(egui::Shape::Noop));
-                        row.set_selected(selected && !silver_rows && !stellar);
+                        let background = (aurora_rows || stellar || silver_rows && selected).then(|| painter.add(egui::Shape::Noop));
+                        row.set_selected(selected && !aurora_rows && !silver_rows && !stellar);
                         // Not selectable, so clicks reach the row.
                         let text = |ui: &mut egui::Ui, text: String| {
                             let mut label = egui::RichText::new(text);
@@ -976,7 +985,7 @@ impl Finder {
                                     egui::Color32::from_rgb(22, 36, 52)
                                 };
                                 label = label.color(ink);
-                            } else if silver_rows && selected {
+                            } else if (aurora_rows || silver_rows) && selected {
                                 label = label.color(egui::Color32::WHITE);
                             }
                             ui.add(egui::Label::new(label).selectable(false).truncate());
@@ -1017,7 +1026,9 @@ impl Finder {
                             let r = cells.expand2(half_gap);
                             let visuals = &response.ctx.style().visuals;
                             if let Some(layer) = background {
-                                let shape = if stellar {
+                                let shape = if aurora_rows {
+                                    theme::aurora_row(&response, r.shrink2(egui::vec2(4.0, 3.0)), selected, &item.key)
+                                } else if stellar {
                                     theme::stellar_row(r.shrink2(egui::vec2(4.0, 3.5)), selected, response.hovered(), look.highlight)
                                 } else {
                                     theme::remake_highlight(r.shrink2(egui::vec2(0.0, 1.0)), false)

@@ -17,6 +17,7 @@ pub enum GameTheme {
     Remake,
     Original,
     StellarBlade,
+    Aurora,
 }
 
 /// `None` keeps what the theme (light or dark, following Windows) uses.
@@ -169,10 +170,11 @@ impl Appearance {
 
         if let Some(game) = self.game_theme {
             let stellar = game == GameTheme::StellarBlade;
+            let aurora = game == GameTheme::Aurora;
             for font in style.text_styles.values_mut() {
                 if font.family == egui::FontFamily::Proportional {
-                    font.family = egui::FontFamily::Name(if stellar { "stellar" } else { "re4" }.into());
-                    if stellar {
+                    font.family = egui::FontFamily::Name(if stellar || aurora { "stellar" } else { "re4" }.into());
+                    if stellar || aurora {
                         font.size *= 1.16;
                     }
                 }
@@ -181,6 +183,7 @@ impl Appearance {
             style.spacing.item_spacing = egui::vec2(9.0, 6.0);
             let v = &mut style.visuals;
             let (base, trim, accent, selected) = match game {
+                GameTheme::Aurora => ([12, 14, 31], [66, 68, 101], [115, 244, 210], [49, 51, 95]),
                 GameTheme::StellarBlade => ([10, 13, 16], [59, 64, 69], [114, 186, 255], [40, 73, 100]),
                 GameTheme::Remake => ([7, 15, 24], [75, 83, 90], [222, 221, 211], [64, 69, 74]),
                 GameTheme::Original => ([27, 27, 26], [106, 103, 94], [190, 186, 149], [78, 79, 58]),
@@ -199,10 +202,18 @@ impl Appearance {
                 let w = &mut v.widgets;
                 for widget in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
                     widget.fg_stroke.color = color(if game == GameTheme::Original { [224, 221, 206] } else { [234, 234, 229] });
-                    widget.corner_radius = egui::CornerRadius::same(2);
+                    widget.corner_radius = egui::CornerRadius::same(if aurora { 7 } else { 2 });
                     widget.bg_stroke = glow;
                     widget.bg_fill = color(selected);
                     widget.weak_bg_fill = color(selected);
+                }
+                if aurora {
+                    w.noninteractive.fg_stroke.color = color([207, 213, 235]);
+                    v.panel_fill = color(base).gamma_multiply(0.57);
+                    v.menu_corner_radius = egui::CornerRadius::same(9);
+                    v.window_stroke = egui::Stroke::new(1.0, color([123, 105, 204]));
+                    w.open.bg_stroke = glow;
+                    w.hovered.weak_bg_fill = color([54, 52, 101]);
                 }
                 if stellar {
                     w.noninteractive.fg_stroke.color = color([213, 217, 220]);
@@ -248,6 +259,7 @@ impl Appearance {
     pub fn view_background(&self) -> [f32; 3] {
         match self.background {
             Some(rgb) => rgb.map(|c| f32::from(c) / 255.0 * 0.85),
+            None if self.game_theme == Some(GameTheme::Aurora) => [0.045, 0.054, 0.119],
             None if self.game_theme == Some(GameTheme::StellarBlade) => [0.04, 0.05, 0.06],
             None if self.game_theme == Some(GameTheme::Remake) => [0.028, 0.064, 0.101],
             None if self.game_theme == Some(GameTheme::Original) => [0.093, 0.093, 0.09],
@@ -269,7 +281,7 @@ mod tests {
         }
         let saved: Appearance = serde_json::from_str(r#"{"modern":false,"re4":"Original"}"#).unwrap();
         assert!(saved.game_theme == Some(GameTheme::Original));
-        for game in [GameTheme::Remake, GameTheme::Original, GameTheme::StellarBlade] {
+        for game in [GameTheme::Remake, GameTheme::Original, GameTheme::StellarBlade, GameTheme::Aurora] {
             let look = Appearance { modern: false, game_theme: Some(game), ..Default::default() };
             let saved = serde_json::to_string(&look).unwrap();
             assert!(serde_json::from_str::<Appearance>(&saved).unwrap() == look);

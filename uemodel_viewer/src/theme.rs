@@ -37,6 +37,20 @@ pub fn backdrop(ctx: &egui::Context, game: GameTheme, cached: &mut Option<(GameT
         let image = match game {
             GameTheme::Remake => decode(include_bytes!("forest.jpg")),
             GameTheme::Original => decode(include_bytes!("case.jpg")),
+            GameTheme::Aurora => image::RgbaImage::from_fn(1200, 720, |x, y| {
+                let u = x as f32 / 1200.0;
+                let v = y as f32 / 720.0;
+                let curve = 0.55 + 0.24 * (u * 5.7 + 0.6).sin() - 0.14 * u;
+                let d = v - curve;
+                let violet = 1.0 / (1.0 + 110.0 * d * d);
+                let offset = d + 0.11 * (u * 8.0).cos() + 0.07;
+                let mint = 1.0 / (1.0 + 300.0 * offset * offset);
+                let grain = ((x * 73 + y * 17 + x * y * 31) % 103) as f32 / 103.0;
+                let stars = if (x * 311 + y * 193 + x * y * 7) % 2539 == 0 { 85.0 } else { 0.0 };
+                let base = 7.0 + grain * 3.0 + stars;
+                image::Rgba([(base + 33.0 * violet) as u8, (base + 4.0 + 44.0 * mint) as u8,
+                             (base + 18.0 + 57.0 * violet + 32.0 * mint) as u8, 255])
+            }),
             GameTheme::StellarBlade => image::RgbaImage::from_fn(1600, 900, |x, y| {
                 let u = x as f32 / 1600.0;
                 let v = y as f32 / 900.0;
@@ -70,6 +84,63 @@ pub fn backdrop(ctx: &egui::Context, game: GameTheme, cached: &mut Option<(GameT
     }
     ctx.layer_painter(egui::LayerId::background()).with_clip_rect(ctx.available_rect())
         .image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+}
+
+const MINT: Color32 = Color32::from_rgb(115, 244, 210);
+const IRIS: Color32 = Color32::from_rgb(165, 140, 255);
+
+/// Fade in popup contents without moving their click targets.
+pub fn aurora_menu(ui: &mut Ui) {
+    let id = ui.id().with("aurora_open");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let now = ui.input(|i| i.time);
+    let start = ui.ctx().data_mut(|data| {
+        let start = data.get_temp::<(u64, f64)>(id)
+            .filter(|(last, _)| pass.saturating_sub(*last) <= 1)
+            .map_or(now, |(_, start)| start);
+        data.insert_temp(id, (pass, start));
+        start
+    });
+    let t = ((now - start) / 0.16).clamp(0.0, 1.0) as f32;
+    if t < 1.0 {
+        ui.multiply_opacity(1.0 - 0.7 * (1.0 - t).powi(2));
+        ui.ctx().request_repaint();
+    }
+}
+
+pub fn aurora_rail(ui: &Ui, bar: Rect, span: f32, active: usize) {
+    let p = ui.painter();
+    let slot = ui.ctx().animate_value_with_time(ui.id().with("aurora_tab"), active as f32, 0.22);
+    let center = bar.center() + Vec2::new((slot - 1.5) * span / 4.0, 0.0);
+    let pill = Rect::from_center_size(center, Vec2::new(span / 4.0 - 6.0, 38.0));
+    p.rect_filled(pill, 12.0, Color32::from_rgb(49, 47, 88));
+    p.rect_stroke(pill, 12.0, Stroke::new(1.0, IRIS), egui::StrokeKind::Inside);
+    let star = pill.center_bottom();
+    for (r, alpha) in [(9.0, 18), (5.0, 55), (2.5, 255)] {
+        p.circle_filled(star, r, Color32::from_rgba_unmultiplied(115, 244, 210, alpha));
+    }
+}
+
+/// Keep the text stationary while the selection sweeps across the row.
+pub fn aurora_row(response: &egui::Response, rect: Rect, selected: bool, key: &str) -> Shape {
+    let id = egui::Id::new(("aurora_file", key));
+    let hover = response.ctx.animate_bool_with_time(id.with("hover"), response.hovered(), 0.12);
+    let t = response.ctx.animate_bool_with_time(id, selected, 0.28);
+    let mut layers = vec![Shape::rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(47, 53, 90, (62.0 + hover * 90.0) as u8))];
+    if t > 0.0 {
+        layers.push(Shape::rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(75, 57, 143, (168.0 * t) as u8)));
+        let mut band = rect;
+        band.max.x = band.min.x + band.width() * t;
+        layers.push(Shape::rect_filled(band, 7.0, Color32::from_rgba_unmultiplied(42, 135, 150, 70)));
+        if selected && t < 1.0 {
+            layers.push(Shape::line_segment([band.right_top(), band.right_bottom()], Stroke::new(2.0, MINT)));
+        }
+    }
+    if selected {
+        layers.push(Shape::rect_stroke(rect, 7.0, Stroke::new(1.0, IRIS), egui::StrokeKind::Inside));
+        layers.push(Shape::rect_filled(Rect::from_center_size(rect.left_center(), Vec2::new(4.0, rect.height() * 0.62)), 2.0, MINT));
+    }
+    Shape::Vec(layers)
 }
 
 pub fn stellar_row(rect: Rect, selected: bool, hovered: bool, highlight: Option<[u8; 3]>) -> Shape {
@@ -291,7 +362,7 @@ mod tests {
         install_fonts(&ctx);
         for (modern, game_theme) in [
             (true, None), (false, None), (false, Some(GameTheme::Remake)),
-            (false, Some(GameTheme::Original)), (false, Some(GameTheme::StellarBlade)),
+            (false, Some(GameTheme::Original)), (false, Some(GameTheme::StellarBlade)), (false, Some(GameTheme::Aurora)),
         ] {
             for font_size in [10.0, 13.0, 18.0, 22.0] {
                 Appearance { modern, game_theme, font_size, ..Default::default() }.apply(&ctx);

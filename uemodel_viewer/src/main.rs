@@ -766,6 +766,9 @@ impl App {
             egui::ComboBox::from_id_salt("shading")
                 .selected_text(self.options.shading.label())
                 .show_ui(ui, |ui| {
+                    if self.settings.settings.appearance.game_theme == Some(appearance::GameTheme::Aurora) {
+                        theme::aurora_menu(ui);
+                    }
                     for shading in Shading::ALL {
                         ui.selectable_value(&mut self.options.shading, shading, shading.label());
                     }
@@ -1219,7 +1222,8 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let stellar = appearance.game_theme == Some(appearance::GameTheme::StellarBlade);
-                    if stellar || appearance.game_theme == Some(appearance::GameTheme::Remake) {
+                    let aurora = appearance.game_theme == Some(appearance::GameTheme::Aurora);
+                    if aurora || stellar || appearance.game_theme == Some(appearance::GameTheme::Remake) {
                         let viewer = if parts > 1 { format!("3D Viewer ({parts})") } else { "3D Viewer".to_owned() };
                         let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
                                     (Some(Tab::Settings), "Settings"), (None, "Console")];
@@ -1227,7 +1231,10 @@ impl eframe::App for App {
                         let span = width.min(620.0);
                         let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::hover());
                         let p = ui.painter();
-                        if !stellar {
+                        if aurora {
+                            let active = match self.tab { Tab::Files => 0, Tab::Viewer => 1, Tab::Settings => 2 };
+                            theme::aurora_rail(ui, bar, span, active);
+                        } else if !stellar {
                             p.line_segment([bar.left_top(), bar.right_top()], egui::Stroke::new(1.0, egui::Color32::from_gray(113)));
                         }
                         for (i, (tab, label)) in tabs.into_iter().enumerate() {
@@ -1242,7 +1249,14 @@ impl eframe::App for App {
                                 }
                             }
                             let active = tab.map_or(self.console_open, |tab| self.tab == tab);
-                            if active && stellar {
+                            if aurora {
+                                let hover = ctx.animate_bool_with_time(response.id.with("aurora_hover"), response.hovered(), 0.14);
+                                let strength = if tab.is_none() && active { 1.0 } else { hover };
+                                if strength > 0.0 {
+                                    p.rect_filled(rect.shrink(5.0), 11.0,
+                                        egui::Color32::from_rgba_unmultiplied(80, 240, 210, (48.0 * strength) as u8));
+                                }
+                            } else if active && stellar {
                                 let line = rect.shrink2(egui::vec2(rect.width() * 0.12, 1.5));
                                 p.line_segment([line.left_bottom(), line.right_bottom()], egui::Stroke::new(3.0, egui::Color32::WHITE));
                             } else if active {
@@ -1251,7 +1265,7 @@ impl eframe::App for App {
                             let bright = active || response.hovered() || response.has_focus();
                             let ink = if bright { egui::Color32::from_rgb(249, 248, 241) } else { egui::Color32::from_gray(174) };
                             let size = (rect.width() / (label.len() as f32 * 0.62)).clamp(12.0, 21.0);
-                            let font = if stellar {
+                            let font = if stellar || aurora {
                                 egui::FontId::new(size * 1.12, egui::FontFamily::Name("stellar".into()))
                             } else {
                                 egui::FontId::new(size, egui::FontFamily::Name("re4".into()))

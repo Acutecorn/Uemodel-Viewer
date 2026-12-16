@@ -182,10 +182,14 @@ impl SettingsTab {
                 ("RE4 Remake", false, Some(GameTheme::Remake)),
                 ("RE4 Original", false, Some(GameTheme::Original)),
                 ("Stellar Blade", false, Some(GameTheme::StellarBlade)),
+                ("Aurora", false, Some(GameTheme::Aurora)),
             ];
             let mut choice = (look.modern && look.game_theme.is_none(), look.game_theme);
             let current = themes.iter().find(|(_, modern, game)| (*modern, *game) == choice).unwrap();
             egui::ComboBox::from_id_salt("theme").selected_text(current.0).show_ui(ui, |ui| {
+                if look.game_theme == Some(GameTheme::Aurora) {
+                    crate::theme::aurora_menu(ui);
+                }
                 for (label, modern, game) in themes {
                     ui.selectable_value(&mut choice, (modern, game), label);
                 }
