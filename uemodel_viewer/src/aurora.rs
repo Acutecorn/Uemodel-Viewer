@@ -73,7 +73,7 @@ pub fn combo(ui: &Ui, menu: egui::ComboBox) -> egui::ComboBox {
         let d = Vec2::angled(t * std::f32::consts::PI) * (rect.width() * 0.31);
         let n = Vec2::new(-d.y, d.x) * 0.34;
         ui.painter().add(Shape::line(vec![c - d - n, c + n, c + d - n],
-            Stroke::new(1.8, if open { MINT } else { IRIS })));
+            Stroke::new(1.8_f32, if open { MINT } else { IRIS })));
     })
 }
 
@@ -96,7 +96,7 @@ pub fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
     let border = if response.has_focus() || response.hovered() { IRIS } else if *value { MINT } else { Color32::from_rgb(99, 100, 138) };
     p.rect_filled(r, 12.0, Color32::from_rgb(24, 25, 52));
     p.rect_filled(r, 12.0, MINT.gamma_multiply(0.25 * t));
-    p.rect_stroke(r, 12.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    p.rect_stroke(r, 12.0, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
     let radius = track.y * 0.5;
     let center = r.left_center() + Vec2::new(radius + t * (track.x - track.y), 0.0);
     p.circle_filled(center, radius - 2.5, if *value { MINT } else { Color32::from_gray(181) });
@@ -117,7 +117,7 @@ pub fn button(ui: &mut Ui, available: bool, text: &str) -> Response {
         for radius in [52.0, 36.0, 22.0, 12.0] {
             p.circle_filled(center, radius, MINT.gamma_multiply(0.055));
         }
-        p.hline(x - 19.0..=x + 19.0, rect.bottom() - 2.0, Stroke::new(1.5, MINT));
+        p.hline(x - 19.0..=x + 19.0, rect.bottom() - 2.0, Stroke::new(1.5_f32, MINT));
     }
     if response.is_pointer_button_down_on() {
         p.rect_filled(rect, 7.0, IRIS.gamma_multiply(0.28));
