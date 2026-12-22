@@ -78,6 +78,7 @@ impl Part {
                 "psk" | "pskx" => psk::parse(&bytes, &stem)?,
                 "obj" => obj::parse(&bytes, &stem)?,
                 "fbx" => fbx::parse(&bytes, &stem)?,
+                "uasset" => ucas::parse_uasset(&bytes, &stem)?,
                 _ => uemodel::parse(&bytes)?,
             };
             Ok((model, remesh::is_mesh(&bytes)))
@@ -717,7 +718,7 @@ impl App {
 
     fn choose_files() -> Option<Vec<PathBuf>> {
         rfd::FileDialog::new()
-            .add_filter("Models", &["uemodel", "pskx", "psk", "obj", "fbx", "ucas"])
+            .add_filter("Models", &["uemodel", "pskx", "psk", "obj", "fbx", "ucas", "uasset"])
             .add_filter("RE Engine mesh", &[
     "1902042334",
     "32",
@@ -870,7 +871,7 @@ impl App {
         }
         let first_slot: usize = self.scene.parts.iter().take(self.current).map(|p| p.slots.len()).sum();
         let Some(asset) = self.scene.parts.get_mut(self.current) else {
-            ui.label("Open a .uemodel, .pskx, .obj, .fbx or .ucas file, or drop one on this window.");
+            ui.label("Open a .uemodel, .pskx, .obj, .fbx, .ucas or .uasset file, or drop one on this window.");
             return;
         };
         let mut lod_changed = false;
@@ -1023,7 +1024,7 @@ impl App {
     fn view(&mut self, ui: &mut egui::Ui) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         if self.scene.parts.is_empty() {
-            hint(ui, rect, "Drop a .uemodel, .pskx, .obj, .fbx or .ucas here");
+            hint(ui, rect, "Drop a .uemodel, .pskx, .obj, .fbx, .ucas or .uasset here");
             return;
         }
         let options = self.view_options();

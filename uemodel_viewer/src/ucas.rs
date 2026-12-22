@@ -282,6 +282,9 @@ impl Header {
     }
 }
 
+/// The hash algorithm id in every Unreal 5 name batch.
+const NAME_HASH_VERSION: u64 = 0xC164_0000;
+
 /// Class hashes of the Unreal 5 script classes the viewer cares about.
 const CLASS_SKELETAL_MESH: u64 = 0x42d9_3e6a_cfce_1861;
 const CLASS_MATERIAL_INSTANCE: u64 = 0x7f72_53ab_5570_e48f;
@@ -310,8 +313,8 @@ fn bundle_offsets(entries: &[u8], exports: &[(u64, u64, String)], cooked: u64) -
     offsets.into_iter().collect()
 }
 
-/// Unreal 5.0 to 5.2 zen package header. Later versions add tables between
-/// the export map and the names and are refused instead of misread.
+/// Unreal 5 zen package header. Later versions add table offsets between
+/// the export map and the names, so the names start further in.
 fn read_header5(d: &[u8]) -> Result<Header> {
     let mut c = Cur::new(d, 0);
     let versioned = c.u32()? != 0;
@@ -331,6 +334,10 @@ fn read_header5(d: &[u8]) -> Result<Header> {
         c.take(n * 20)?;
     }
     // The name batch: count, string bytes, hash version, hashes, lengths, strings.
+    // Newer versions have two or four more offsets first; the hash version finds it.
+    if let Some(skip) = [0, 8, 16].into_iter().find(|&s| d.get(c.p + s + 8..c.p + s + 16).is_some_and(|v| le(v) == NAME_HASH_VERSION)) {
+        c.take(skip)?;
+    }
     let count = c.i32()?;
     ensure!((0..1 << 22).contains(&count), "bad name table");
     let count = count as usize;
@@ -527,8 +534,8 @@ fn bulk<'a>(c: &mut Cur<'a>) -> Result<(usize, usize, &'a [u8])> {
 /// Find the start of the native data of an Unreal 5 skeletal mesh: the
 /// object guid flag, strip flags, bounds and then the material list.
 /// Returns whether vertex colors are expected (unknown, so left to the
-/// caller to detect).
-fn find_native_start(c: &mut Cur, h: &Header) -> Result<bool> {
+/// caller to detect) and how many extra bytes end each material slot.
+fn find_native_start(c: &mut Cur, h: &Header) -> Result<(bool, usize)> {
     let from = c.p;
     let limit = (from + 1024).min(c.d.len());
     // Mods may retain tagged properties, including large LODInfo arrays.
@@ -536,8 +543,10 @@ fn find_native_start(c: &mut Cur, h: &Header) -> Result<bool> {
     let mut tagged = Cur::new(c.d, from);
     let candidate = skip_properties(&mut tagged, &h.names).ok().map(|colors| (tagged.p, colors));
     for (p, colors) in candidate.into_iter().chain((from..limit).map(|p| (p, false))) {
-        let mut t = Cur::new(c.d, p);
-        let ok = (|| -> Result<bool> {
+        // Newer versions end each slot with an overlay material index (4 bytes).
+        // The right size is the one that leaves a consistent skeleton behind it.
+        let fits = |extra: usize| (|| -> Result<bool> {
+            let mut t = Cur::new(c.d, p);
             let guid = t.i32()?;
             if guid != 0 {
                 return Ok(false);
@@ -568,17 +577,26 @@ fn find_native_start(c: &mut Cur, h: &Header) -> Result<bool> {
                 if t.i32()? != 0 {
                     t.take(8)?;
                 }
-                t.take(24)?;
+                t.take(24 + extra)?;
             }
-            Ok(true)
+            let bones = t.count(12)?;
+            t.take(bones * 12)?;
+            Ok(t.i32()? as usize == bones)
         })()
         .unwrap_or(false);
-        if ok {
+        if let Some(extra) = [0, 4].into_iter().find(|&e| fits(e)) {
             c.p = p;
-            return Ok(colors);
+            return Ok((colors, extra));
         }
     }
     bail!("could not find the mesh data in this Unreal 5 package")
+}
+
+/// A cooked Unreal 5 `.uasset` saved on its own, as extracted from a
+/// container. Without the container, material paths stay unknown.
+pub fn parse_uasset(d: &[u8], name: &str) -> Result<Model> {
+    ensure!(!d.starts_with(&[0xC1, 0x83, 0x2A, 0x9E]), "editor and classic .uasset/.uexp packages are not supported, only cooked IoStore ones");
+    parse_skeletal(d, true, name, &|_| String::new())
 }
 
 fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> String) -> Result<Model> {
@@ -596,7 +614,7 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
     ensure!(start <= d.len() as u64, "the mesh export lies outside the package");
     let end = start.saturating_add(*size).min(d.len() as u64) as usize;
     let mut c = Cur::new(&d[..end], start as usize);
-    let has_vertex_colors = if h.ue5 { find_native_start(&mut c, &h)? } else { skip_properties(&mut c, &h.names)? };
+    let (has_vertex_colors, slot_extra) = if h.ue5 { find_native_start(&mut c, &h)? } else { (skip_properties(&mut c, &h.names)?, 0) };
     if c.i32()? != 0 {
         c.take(16)?; // object guid
     }
@@ -613,7 +631,7 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
         if c.i32()? != 0 {
             fname(&mut c, &h.names)?;
         }
-        c.take(8 + 16)?; // UV channel info: two flags, four densities
+        c.take(8 + 16 + slot_extra)?; // UV channel info: two flags, four densities; overlay material
     }
 
     let count = c.count(12)?;
@@ -765,19 +783,32 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
     let (_, _, weight_data) = bulk(&mut c)?;
     let (ib, wb) = (if wide_index { 2 } else { 1 }, if wide_weight { 2 } else { 1 });
     let stride = max_influences * (ib + wb);
+    // With a variable number of influences per vertex, this table says where
+    // each vertex starts in the weight data (upper bits) and how many it has.
+    c.take(2)?;
+    c.i32()?;
+    let (lookup_size, lookup_count, lookup) = bulk(&mut c)?;
+    let has_lookup = lookup_size == 4 && lookup_count == vertex_count;
     for section in &sections {
         ensure!(section.base <= vertex_count && section.vertices <= vertex_count - section.base,
             "section is outside the vertex buffer");
     }
     let mut skin: Vec<Vec<(u16, f32)>> = Vec::new();
-    if !variable && max_influences > 0 && max_influences <= 16 && weight_data.len() == stride * vertex_count {
+    let readable = if variable { has_lookup } else { max_influences <= 16 && weight_data.len() == stride * vertex_count };
+    if max_influences > 0 && readable {
         for s in &sections {
             for v in s.base..s.base + s.vertices {
-                let r = &weight_data[v * stride..(v + 1) * stride];
+                let (at, influences) = if variable {
+                    let entry = le(&lookup[v * 4..v * 4 + 4]) as usize;
+                    (entry >> 8, entry & 0xff)
+                } else {
+                    (v * stride, max_influences)
+                };
+                let r = weight_data.get(at..at + influences * (ib + wb)).ok_or_else(|| anyhow!("skin weights are truncated"))?;
                 let mut list = Vec::new();
-                for k in 0..max_influences {
+                for k in 0..influences {
                     let bone = if wide_index { u16::from_le_bytes([r[k * 2], r[k * 2 + 1]]) } else { r[k] as u16 };
-                    let o = max_influences * ib + k * wb;
+                    let o = influences * ib + k * wb;
                     let weight = if wide_weight { u16::from_le_bytes([r[o], r[o + 1]]) as f32 / 65535.0 } else { r[o] as f32 / 255.0 };
                     if weight > 0.0 {
                         if let Some(&b) = s.bone_map.get(bone as usize) {
@@ -793,9 +824,6 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
         }
         skin.resize(vertex_count, Vec::new());
     }
-    c.take(2)?;
-    c.i32()?;
-    bulk(&mut c)?;
 
     // Cooked meshes only carry a vertex color buffer when the mesh was saved
     // with vertex colors; without the flag the adjacency index buffer follows
