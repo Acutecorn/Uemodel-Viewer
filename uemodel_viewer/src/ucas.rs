@@ -287,6 +287,7 @@ const NAME_HASH_VERSION: u64 = 0xC164_0000;
 
 /// Class hashes of the Unreal 5 script classes the viewer cares about.
 const CLASS_SKELETAL_MESH: u64 = 0x42d9_3e6a_cfce_1861;
+const CLASS_STATIC_MESH: u64 = 0x407c_de1a_593e_47cf;
 const CLASS_MATERIAL_INSTANCE: u64 = 0x7f72_53ab_5570_e48f;
 const CLASS_TEXTURE_2D: u64 = 0x5b93_bca7_96d1_fa6f;
 
@@ -594,11 +595,175 @@ fn find_native_start(c: &mut Cur, h: &Header) -> Result<(bool, usize)> {
     bail!("could not find the mesh data in this Unreal 5 package")
 }
 
+/// Find the LOD list of a static mesh: object guid flag, strip flags, cooked
+/// flag, body setup, nav collision, lighting guid and sockets come before it.
+/// The whole chain up to the first position buffer has to fit.
+fn find_static_lods(c: &Cur) -> Option<usize> {
+    let fits = |p: usize| -> Result<usize> {
+        let mut t = Cur::new(c.d, p);
+        ensure!(t.i32()? == 0, "guid");
+        let strip = [t.u8()?, t.u8()?];
+        ensure!(strip[0] & 1 != 0 && strip[1] == 0 && t.i32()? == 1, "flags");
+        t.take(8 + 16)?;
+        let sockets = t.count(4)?;
+        t.take(sockets * 4)?;
+        let at = t.p;
+        ensure!((1..=8).contains(&t.i32()?), "LOD count");
+        t.take(2)?;
+        let sections = t.count(40)?;
+        ensure!((1..=64).contains(&sections), "section count");
+        t.take(sections * 40)?;
+        t.take(56 + 4)?; // bounds, max deviation
+        ensure!(t.i32()? == 0 && t.i32()? == 1, "LOD 0 is not stored inline");
+        t.take(4 + 2)?;
+        ensure!(t.i32()? == 12, "position stride");
+        Ok(at)
+    };
+    (c.p..(c.p + 1024).min(c.d.len())).find_map(|p| fits(p).ok())
+}
+
+/// The material slot names, which are the last thing in a static mesh export.
+fn static_slots(d: &[u8], names: &[String]) -> Vec<String> {
+    // Interface, name, UV channel info and overlay material.
+    const SLOT: usize = 4 + 8 + 24 + 4;
+    let read = |count: usize| -> Option<Vec<String>> {
+        let mut c = Cur::new(d, d.len().checked_sub(4 + count * SLOT)?);
+        if c.i32().ok()? != count as i32 {
+            return None;
+        }
+        (0..count)
+            .map(|_| {
+                let interface = c.i32().ok()?;
+                let name = fname(&mut c, names).ok()?;
+                let initialized = c.i32().ok()?;
+                c.take(SLOT - 16).ok()?;
+                (interface <= 0 && initialized == 1).then_some(name)
+            })
+            .collect()
+    };
+    (1..=64).find_map(read).unwrap_or_default()
+}
+
+/// LOD 0 of a cooked static mesh, as stored by Unreal newer than 5.2.
+fn parse_static(d: &[u8], h: &Header, index: usize) -> Result<Model> {
+    let (offset, size, name) = &h.exports[index];
+    let start = h.start(*offset);
+    ensure!(start <= d.len() as u64, "the mesh export lies outside the package");
+    let end = start.saturating_add(*size).min(d.len() as u64) as usize;
+    let mut c = Cur::new(&d[..end], start as usize);
+    c.p = find_static_lods(&c).ok_or_else(|| anyhow!("this static mesh layout is not supported"))?;
+    c.take(4 + 2)?; // LOD count, strip flags
+
+    let section_count = c.count(40)?;
+    let mut sections = Vec::new();
+    for _ in 0..section_count {
+        let material = c.i32()?.max(0) as usize;
+        let first = c.u32()? as usize;
+        let triangles = c.u32()? as usize;
+        c.take(7 * 4)?; // vertex range and five flags
+        sections.push((material, first, triangles));
+    }
+    // Bounds, max deviation, cooked out, inlined, one more int, strip flags.
+    c.take(56 + 4 + 4 + 4 + 4 + 2)?;
+
+    c.take(8)?; // stride and vertex count
+    let (size, vertex_count, raw) = bulk(&mut c)?;
+    ensure!(size == 12, "unexpected position format");
+    let positions: Vec<[f32; 3]> = raw
+        .chunks_exact(12)
+        .map(|b| [0, 4, 8].map(|o| f32::from_le_bytes(b[o..o + 4].try_into().unwrap())))
+        .collect();
+    let (normals, uvs) = tangents_and_uvs(&mut c, vertex_count)?;
+
+    let mut colors = Vec::new();
+    c.take(2)?; // strip flags
+    c.i32()?; // stride
+    if c.i32()? > 0 {
+        let (size, n, raw) = bulk(&mut c)?;
+        if size == 4 && n == vertex_count {
+            colors.push(("Color".to_owned(), raw.chunks_exact(4).map(|b| [b[2], b[1], b[0], b[3]]).collect()));
+        }
+    }
+
+    let wide = c.i32()? != 0;
+    let (_, _, raw) = bulk(&mut c)?;
+    let indices: Vec<u32> = if wide {
+        raw.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    } else {
+        raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32).collect()
+    };
+
+    let slots = static_slots(&d[..end], &h.names);
+    let mut lod = Lod { name: "LOD 0".into(), positions, normals, uvs, indices, colors, ..Default::default() };
+    for (material, first_index, triangles) in sections {
+        ensure!(first_index + triangles * 3 <= lod.indices.len(), "section is outside the index buffer");
+        lod.sections.push(Section {
+            material: slots.get(material).cloned().unwrap_or_else(|| format!("Material {material}")),
+            material_path: String::new(),
+            first_index,
+            index_count: triangles * 3,
+        });
+    }
+    finish_lod(&mut lod)?;
+    Ok(Model { name: name.clone(), format: "Unreal static mesh".into(), lods: vec![lod], bones: Vec::new() })
+}
+
 /// A cooked Unreal 5 `.uasset` saved on its own, as extracted from a
 /// container. Without the container, material paths stay unknown.
 pub fn parse_uasset(d: &[u8], name: &str) -> Result<Model> {
     ensure!(!d.starts_with(&[0xC1, 0x83, 0x2A, 0x9E]), "editor and classic .uasset/.uexp packages are not supported, only cooked IoStore ones");
+    let h = read_header(d, true)?;
+    if !h.classes.contains(&CLASS_SKELETAL_MESH) {
+        if let Some(index) = h.classes.iter().position(|&c| c == CLASS_STATIC_MESH) {
+            return parse_static(d, &h, index);
+        }
+    }
     parse_skeletal(d, true, name, &|_| String::new())
+}
+
+/// The static mesh vertex buffer (tangents and UVs), which skeletal and
+/// static meshes store the same way. Returns the normals and the UV sets.
+fn tangents_and_uvs(c: &mut Cur, vertex_count: usize) -> Result<(Vec<[f32; 3]>, Vec<Vec<[f32; 2]>>)> {
+    c.take(2)?; // strip flags
+    let uv_sets = c.count(0)?;
+    let n = c.count(0)?;
+    ensure!(n == vertex_count, "vertex buffers disagree on the vertex count");
+    let full_uv = c.i32()? != 0;
+    let high_tangent = c.i32()? != 0;
+    let (tsize, tcount, tangents) = bulk(c)?;
+    ensure!(tcount == vertex_count && tsize == if high_tangent { 16 } else { 8 }, "unexpected tangent format");
+    let (usize_, ucount, uvs_raw) = bulk(c)?;
+    let uv_stride = if full_uv { 8 } else { 4 };
+    // One bulk element is a single UV: UV0, UV1, ... for each vertex in turn,
+    // so the element size is one UV and the element count is sets x vertices.
+    ensure!(uv_sets == 0 || (usize_ == uv_stride && ucount == uv_sets * vertex_count), "unexpected UV format");
+
+    let normals: Vec<[f32; 3]> = tangents
+        .chunks_exact(tsize)
+        .map(|t| {
+            if high_tangent {
+                let v = |o: usize| packed_normal_short(u16::from_le_bytes([t[o], t[o + 1]]));
+                [v(8), v(10), v(12)]
+            } else {
+                [packed_normal_byte(t[4]), packed_normal_byte(t[5]), packed_normal_byte(t[6])]
+            }
+        })
+        .collect();
+    let mut uvs: Vec<Vec<[f32; 2]>> = Vec::new();
+    for set in 0..uv_sets {
+        let mut v = Vec::with_capacity(vertex_count);
+        for i in 0..vertex_count {
+            let o = (i * uv_sets + set) * uv_stride;
+            let b = &uvs_raw[o..o + uv_stride];
+            v.push(if full_uv {
+                [f32::from_le_bytes(b[..4].try_into()?), f32::from_le_bytes(b[4..8].try_into()?)]
+            } else {
+                [half(u16::from_le_bytes([b[0], b[1]])), half(u16::from_le_bytes([b[2], b[3]]))]
+            });
+        }
+        uvs.push(v);
+    }
+    Ok((normals, uvs))
 }
 
 fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> String) -> Result<Model> {
@@ -735,45 +900,7 @@ fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> Stri
         .map(|b| [0, 4, 8].map(|o| f32::from_le_bytes(b[o..o + 4].try_into().unwrap())))
         .collect();
 
-    c.take(2)?; // strip flags
-    let uv_sets = c.count(0)?;
-    let n = c.count(0)?;
-    ensure!(n == vertex_count, "vertex buffers disagree on the vertex count");
-    let full_uv = c.i32()? != 0;
-    let high_tangent = c.i32()? != 0;
-    let (tsize, tcount, tangents) = bulk(&mut c)?;
-    ensure!(tcount == vertex_count && tsize == if high_tangent { 16 } else { 8 }, "unexpected tangent format");
-    let (usize_, ucount, uvs_raw) = bulk(&mut c)?;
-    let uv_stride = if full_uv { 8 } else { 4 };
-    // One bulk element is a single UV: UV0, UV1, ... for each vertex in turn,
-    // so the element size is one UV and the element count is sets x vertices.
-    ensure!(uv_sets == 0 || (usize_ == uv_stride && ucount == uv_sets * vertex_count), "unexpected UV format");
-
-    let normals: Vec<[f32; 3]> = tangents
-        .chunks_exact(tsize)
-        .map(|t| {
-            if high_tangent {
-                let v = |o: usize| packed_normal_short(u16::from_le_bytes([t[o], t[o + 1]]));
-                [v(8), v(10), v(12)]
-            } else {
-                [packed_normal_byte(t[4]), packed_normal_byte(t[5]), packed_normal_byte(t[6])]
-            }
-        })
-        .collect();
-    let mut uvs: Vec<Vec<[f32; 2]>> = Vec::new();
-    for set in 0..uv_sets {
-        let mut v = Vec::with_capacity(vertex_count);
-        for i in 0..vertex_count {
-            let o = (i * uv_sets + set) * uv_stride;
-            let b = &uvs_raw[o..o + uv_stride];
-            v.push(if full_uv {
-                [f32::from_le_bytes(b[..4].try_into()?), f32::from_le_bytes(b[4..8].try_into()?)]
-            } else {
-                [half(u16::from_le_bytes([b[0], b[1]])), half(u16::from_le_bytes([b[2], b[3]]))]
-            });
-        }
-        uvs.push(v);
-    }
+    let (normals, uvs) = tangents_and_uvs(&mut c, vertex_count)?;
 
     // Skin weights: the viewer does not draw with them, but Blender gets them.
     c.take(2)?;
