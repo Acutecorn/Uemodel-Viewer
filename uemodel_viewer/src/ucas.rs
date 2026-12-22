@@ -335,9 +335,9 @@ fn read_header5(d: &[u8]) -> Result<Header> {
     }
     // The name batch: count, string bytes, hash version, hashes, lengths, strings.
     // Newer versions have two or four more offsets first; the hash version finds it.
-    if let Some(skip) = [0, 8, 16].into_iter().find(|&s| d.get(c.p + s + 8..c.p + s + 16).is_some_and(|v| le(v) == NAME_HASH_VERSION)) {
-        c.take(skip)?;
-    }
+    let skip = [0, 8, 16].into_iter().find(|&s| d.get(c.p + s + 8..c.p + s + 16).is_some_and(|v| le(v) == NAME_HASH_VERSION)).unwrap_or(0);
+    c.take(skip)?;
+    let newer = skip != 0;
     let count = c.i32()?;
     ensure!((0..1 << 22).contains(&count), "bad name table");
     let count = count as usize;
@@ -388,14 +388,16 @@ fn read_header5(d: &[u8]) -> Result<Header> {
         }
     }
     // Keep the cooked-offset fallback for layouts without this command table.
-    if classes.contains(&CLASS_SKELETAL_MESH) && graph >= 0 && graph as u64 <= header_size {
+    // Newer packages store each export at its offset from the header's end,
+    // whatever order the commands load them in.
+    if !newer && classes.contains(&CLASS_SKELETAL_MESH) && graph >= 0 && graph as u64 <= header_size {
         if let Some(offsets) = d.get(bundle..graph as usize).and_then(|b| bundle_offsets(b, &exports, cooked)) {
             for (export, offset) in exports.iter_mut().zip(offsets) {
                 export.0 = offset;
             }
         }
     }
-    Ok(Header { names, export_data: header_size as usize, exports, imports, first_global, ue5: true, delta: header_size as i64 - cooked as i64, classes, bulk })
+    Ok(Header { names, export_data: header_size as usize, exports, imports, first_global, ue5: true, delta: header_size as i64 - if newer { 0 } else { cooked as i64 }, classes, bulk })
 }
 
 fn read_header(d: &[u8], ue5: bool) -> Result<Header> {
