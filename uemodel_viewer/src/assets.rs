@@ -349,6 +349,8 @@ pub struct Channels {
     pub occlusion: Option<u8>,
     pub roughness: Option<u8>,
     pub metallic: Option<u8>,
+    /// Subsurface scattering strength, for skin.
+    pub scatter: Option<u8>,
 }
 
 /// The usual layout for a texture with this name. Where the layout is not
@@ -356,10 +358,11 @@ pub struct Channels {
 pub fn channels_for(parameter: &str, name: &str) -> Channels {
     let (parameter, name) = (parameter.to_lowercase(), name.to_lowercase());
     let is = |kind: &str| name.ends_with(&format!("_{kind}")) || (!name.ends_with("_p") && parameter.split([' ', '_']).any(|w| w == kind));
-    let layout = |occlusion, roughness, metallic| Channels { occlusion, roughness, metallic };
+    let layout = |occlusion, roughness, metallic| Channels { occlusion, roughness, metallic, scatter: None };
     if parameter == "mixarm" {
         // Skin's "MixARM" is mid grey in blue, so that channel is not metallic.
-        layout(Some(0), Some(1), None)
+        // It is bright on ears, nose and lips, like a scattering mask.
+        Channels { scatter: Some(2), ..layout(Some(0), Some(1), None) }
     } else if is("orm") || parameter == "arm" {
         layout(Some(0), Some(1), Some(2))
     } else if is("mro") || is("mra") {
@@ -462,7 +465,7 @@ mod tests {
         assert_eq!(color, Some(dir.join("T_Body_D.tga")));
         assert_eq!(normal, Some(dir.join("T_Body_N.tga")));
         assert_eq!(packed, Some(dir.join("T_Body_M.tga")));
-        assert_eq!(channels, Channels { occlusion: Some(0), roughness: Some(1), metallic: None });
+        assert_eq!(channels, Channels { occlusion: Some(0), roughness: Some(1), metallic: None, scatter: Some(2) });
         assert_eq!(guess_maps("M_Other", &found["m_other"].textures).0, Some(dir.join("T_Body_D.tga")));
         fs::remove_dir_all(root).unwrap();
     }
@@ -616,8 +619,8 @@ mod tests {
 
     #[test]
     fn finds_packed_maps_and_their_channels() {
-        let orm = Channels { occlusion: Some(0), roughness: Some(1), metallic: Some(2) };
-        let rough_only = Channels { occlusion: None, roughness: Some(1), metallic: None };
+        let orm = Channels { occlusion: Some(0), roughness: Some(1), metallic: Some(2), scatter: None };
+        let rough_only = Channels { occlusion: None, roughness: Some(1), metallic: None, scatter: None };
         let found = guess_packed("MI_A", &[texture("BaseColor", "T_A_D"), texture("ORM", "T_A_ORM")]);
         assert_eq!(found, (Some("T_A_ORM".into()), orm));
         // FModel files a `_P` map under several names.

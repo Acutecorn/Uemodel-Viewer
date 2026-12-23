@@ -56,7 +56,7 @@ Or download the prebuilt Windows executable from [Releases](https://github.com/A
 - **Find and organize models.** Filter by format, star a selection with **S**, add tags and filter by favorites or tags. **Export CSV…** saves the list with paths, dates, favorites and tags. The library lives in `%APPDATA%\UEModelPreviewer\library.json` on Windows.
 - **Inspect geometry.** Select a level of detail (LOD), hide individual materials, and switch between textured, solid, normals, UV checker and vertex color views. Toggle wireframe, backface culling, the floor grid and the reference skeleton.
 - **Check materials.** Override color, normal and packed maps by hand. Enable alpha cutout to hide transparent pixels.
-- **Automatic textures.** Materials are read from FModel `.json` files or UE Viewer `.props.txt` and `.mat` files in a `Material`, `Materials` or `Mat` folder near the model. For UE Viewer exports, export the textures as `.tga` or `.png`.
+- **Automatic textures.** Materials are read from FModel `.json` files or UE Viewer `.props.txt` and `.mat` files in a `Material`, `Materials` or `Mat` folder near the model. For UE Viewer exports, export the textures as `.tga` or `.png`. Skin using `MixARM` also gets a subtle subsurface glow from the blue channel; change it under **Scattering**.
 - **[Load a model in parts](#models-in-several-parts)** — Preview a character’s head, body, hair and outfit together, even when a game like Aion 2 exports them as separate files.
 - **[Merge bones into one skeleton](#merge-skeletons)** — Give compatible parts a shared armature in Blender while keeping each mesh separate.
 - **[Rename bones for mirroring](#bone-names-and-mirroring)** — Convert left and right bone names to Blender’s `.L` and `.R` suffixes for mirrored posing.

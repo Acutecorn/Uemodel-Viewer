@@ -936,6 +936,7 @@ impl App {
                 ui.horizontal(|ui| channel_picker(ui, "Occlusion", &mut slot.channels.occlusion));
                 ui.horizontal(|ui| channel_picker(ui, "Roughness", &mut slot.channels.roughness));
                 ui.horizontal(|ui| channel_picker(ui, "Metallic", &mut slot.channels.metallic));
+                ui.horizontal(|ui| channel_picker(ui, "Scattering", &mut slot.channels.scatter));
             });
         }
         ui.checkbox(&mut slot.alpha_cutout, "Alpha cutout").on_hover_text("Hide pixels where the color texture is transparent");
