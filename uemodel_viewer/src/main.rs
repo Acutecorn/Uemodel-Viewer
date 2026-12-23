@@ -68,6 +68,7 @@ struct Part {
 
 impl Part {
     fn load(path: &Path) -> anyhow::Result<Self> {
+        anyhow::ensure!(!is_container(path), "this container can hold several models; open it to pick one");
         cache::prune();
         let (model, is_mesh) = cache::decode(&cache::MODELS, || cache::stamp(path), || {
             let bytes = std::fs::read(path)?;

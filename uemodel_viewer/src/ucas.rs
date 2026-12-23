@@ -766,6 +766,25 @@ fn tangents_and_uvs(c: &mut Cur, vertex_count: usize) -> Result<(Vec<[f32; 3]>, 
     Ok((normals, uvs))
 }
 
+/// Whether a loose `.uasset` holds a mesh that `parse_uasset` reads. Only the
+/// header is read, so a folder of large assets can be scanned quickly.
+pub fn is_mesh_uasset(path: &Path) -> bool {
+    use std::io::Read;
+    let read = || -> Result<bool> {
+        let mut file = std::fs::File::open(path)?;
+        let mut head = vec![0u8; 8];
+        file.read_exact(&mut head)?;
+        // The header size; a classic package has other data here.
+        let size = le(&head[4..8]) as usize;
+        ensure!((8..=1 << 22).contains(&size), "not a cooked package");
+        head.resize(size, 0);
+        file.read_exact(&mut head[8..])?;
+        let h = read_header(&head, true)?;
+        Ok(h.classes.iter().any(|&c| c == CLASS_SKELETAL_MESH || c == CLASS_STATIC_MESH))
+    };
+    read().unwrap_or(false)
+}
+
 fn parse_skeletal(d: &[u8], ue5: bool, name: &str, resolve: &dyn Fn(u64) -> String) -> Result<Model> {
     let h = read_header(d, ue5)?;
     let is_mesh = |i: usize| h.classes.get(i) == Some(&CLASS_SKELETAL_MESH);

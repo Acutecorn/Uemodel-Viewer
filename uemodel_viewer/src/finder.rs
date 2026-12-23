@@ -5,7 +5,7 @@ use crate::{
     console,
     library::{self, Library},
     regames::{self, ReSettings},
-    settings,
+    settings, ucas,
 };
 
 use chrono::{DateTime, Local};
@@ -45,20 +45,34 @@ struct FoundFile {
 }
 
 /// Which file types the list shows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Format {
     UeModel,
     Pskx,
-    Both,
+    Uasset,
+    Obj,
+    Fbx,
+    Ucas,
     /// Hides these model files and keeps the RE Engine meshes. Only offered while those are shown.
     ReEngine,
+    All,
 }
 
 impl Format {
-    const ALL: [Format; 4] = [Self::UeModel, Self::Pskx, Self::Both, Self::ReEngine];
+    const ALL: [Format; 8] = [Self::UeModel, Self::Pskx, Self::Uasset, Self::Obj, Self::Fbx, Self::Ucas, Self::ReEngine, Self::All];
 
-    fn options(show_re: bool) -> [Self; 3] {
-        [Self::UeModel, Self::Pskx, if show_re { Self::ReEngine } else { Self::Both }]
+    /// The format of a model file by its extension. RE Engine meshes are told apart elsewhere.
+    fn of(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "uemodel" => Some(Self::UeModel),
+            "psk" | "pskx" => Some(Self::Pskx),
+            "uasset" => Some(Self::Uasset),
+            "obj" => Some(Self::Obj),
+            "fbx" => Some(Self::Fbx),
+            "ucas" => Some(Self::Ucas),
+            _ => None,
+        }
     }
 
     /// The name kept in the session file.
@@ -66,7 +80,12 @@ impl Format {
         match self {
             Self::UeModel => "uemodel",
             Self::Pskx => "pskx",
-            Self::Both => "both",
+            Self::Uasset => "uasset",
+            Self::Obj => "obj",
+            Self::Fbx => "fbx",
+            Self::Ucas => "ucas",
+            // The name sessions saved before this was called "All".
+            Self::All => "both",
             Self::ReEngine => "reengine",
         }
     }
@@ -75,21 +94,17 @@ impl Format {
         match self {
             Self::UeModel => ".uemodel",
             Self::Pskx => ".pskx / .psk",
-            Self::Both => "Both",
+            Self::Uasset => ".uasset",
+            Self::Obj => ".obj",
+            Self::Fbx => ".fbx",
+            Self::Ucas => ".ucas",
+            Self::All => "All",
             Self::ReEngine => ".mesh",
         }
     }
 
     fn matches(self, path: &Path) -> bool {
-        let is = |ext: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
-        let uemodel = is("uemodel");
-        let psk = is("pskx") || is("psk");
-        match self {
-            Self::UeModel => uemodel,
-            Self::Pskx => psk,
-            Self::Both => uemodel || psk,
-            Self::ReEngine => false,
-        }
+        Self::of(path).is_some_and(|format| self == Self::All || self == format)
     }
 }
 
@@ -147,6 +162,8 @@ pub struct Finder {
     characters_only: bool,
     /// The games that have meshes in the results.
     found_games: BTreeSet<String>,
+    /// The formats that have files in the results.
+    found_formats: BTreeSet<Format>,
     sort_column: SortColumn,
     sort_ascending: bool,
     /// The row the keyboard is on, which is also the one previewed.
@@ -188,6 +205,7 @@ impl Default for Finder {
             game_filter: None,
             characters_only: true,
             found_games: BTreeSet::new(),
+            found_formats: BTreeSet::new(),
             sort_column: SortColumn::Name,
             sort_ascending: true,
             selected: None,
@@ -233,7 +251,7 @@ impl Finder {
     /// found depends on the RE Engine folders.
     pub fn configure_re(&mut self, re: &ReSettings) {
         // Session restore can select a hidden option even when scan settings are unchanged.
-        if !Format::options(re.show_in_files).contains(&self.format) {
+        if self.format == Format::ReEngine && !re.show_in_files {
             self.format = Format::UeModel;
         }
         if self.re == *re {
@@ -277,6 +295,7 @@ impl Finder {
         self.scanned_count = 0;
         self.status = "Scanning…".to_owned();
         self.found_games.clear();
+        self.found_formats.clear();
         self.folders = root.as_deref().map(subfolders).unwrap_or_default();
         self.hidden_folders.retain(|h| self.folders.contains(h));
 
@@ -319,7 +338,7 @@ impl Finder {
                         let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         // (stem, mesh number) of an RE Engine mesh; the first bytes tell a real mesh from a file that is just named like one.
                         let re_mesh = show_re.then(|| regames::parse_mesh_name(&file_name)).flatten().filter(|_| is_re_mesh(path));
-                        if re_mesh.is_some() || (!mesh_only && Format::Both.matches(path)) {
+                        if re_mesh.is_some() || (!mesh_only && Format::of(path).is_some_and(|f| f != Format::Uasset || ucas::is_mesh_uasset(path))) {
                             let metadata = fs::metadata(path).ok();
                             let mut searched = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_lowercase();
                             let (name, game, character) = match re_mesh {
@@ -369,12 +388,19 @@ impl Finder {
                     if let Some(game) = item.game.as_ref().filter(|g| !self.found_games.contains(*g)) {
                         self.found_games.insert(game.clone());
                     }
+                    let format = if item.game.is_some() { Some(Format::ReEngine) } else { Format::of(&item.path) };
+                    self.found_formats.extend(format);
                     self.sorted_indices.push(self.results.len());
                     self.results.push(item);
                 }
                 Err(TryRecvError::Empty) => break,
                 Ok(ScanMessage::Finished) | Err(TryRecvError::Disconnected) => {
                     self.receiver = None;
+                    // Show everything rather than an empty list when the folder
+                    // has nothing in the chosen format.
+                    if !self.results.is_empty() && !self.format_options().contains(&self.format) {
+                        self.format = Format::All;
+                    }
                     self.refresh_sort();
                     self.status = format!("Finished scanning {} entries.", self.scanned_count);
                     console::info(format!("Scan finished: {} model file(s) found.", self.results.len()));
@@ -383,6 +409,11 @@ impl Finder {
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    /// What the Format menu offers: the formats found, then "All".
+    fn format_options(&self) -> Vec<Format> {
+        self.found_formats.iter().copied().chain([Format::All]).collect()
     }
 
     fn refresh_sort(&mut self) {
@@ -425,7 +456,7 @@ impl Finder {
                 let item = &self.results[i];
                 let listed = match &item.game {
                     Some(game) => {
-                    self.format == Format::ReEngine
+                    matches!(self.format, Format::ReEngine | Format::All)
                         && self.re.show_in_files
                         && self.game_filter.as_ref().is_none_or(|wanted| wanted == game)
                         && (!self.characters_only || item.character)
@@ -705,11 +736,11 @@ impl Finder {
                 ui.separator();
                 ui.label("Format:");
                 egui::ComboBox::from_id_salt("format").selected_text(self.format.label()).show_ui(ui, |ui| {
-                    for format in Format::options(self.re.show_in_files) {
+                    for format in self.format_options() {
                         ui.selectable_value(&mut self.format, format, format.label());
                     }
                 });
-                if self.format == Format::ReEngine {
+                if self.format == Format::ReEngine || self.format == Format::All && !self.found_games.is_empty() {
                     ui.label("RE Engine:");
                     let selected = self.game_filter.clone().unwrap_or_else(|| "All games".to_owned());
                     egui::ComboBox::from_id_salt("re_game").selected_text(selected).show_ui(ui, |ui| {
@@ -1225,8 +1256,6 @@ mod tests {
 
     #[test]
     fn format_menu_tracks_settings_and_validates_restored_sessions() {
-        assert_eq!(Format::options(false).map(Format::label), [".uemodel", ".pskx / .psk", "Both"]);
-        assert_eq!(Format::options(true).map(Format::label), [".uemodel", ".pskx / .psk", ".mesh"]);
         let mut finder = Finder::default();
         let mut settings = ReSettings::default();
         finder.remember("reengine", &[]);
@@ -1235,7 +1264,7 @@ mod tests {
         finder.remember("both", &[]);
         settings.show_in_files = true;
         finder.configure_re(&settings);
-        assert!(finder.format == Format::UeModel);
+        assert!(finder.format == Format::All);
         finder.format = Format::Pskx;
         for enabled in [false, true] {
             settings.show_in_files = enabled;
@@ -1255,7 +1284,7 @@ mod tests {
         fs::write(nested.join("pl0030.mesh.32"), b"fake").unwrap();
         let mut finder = Finder::default();
         scan_and_wait(&mut finder, &root);
-        finder.format = Format::Both;
+        finder.format = Format::All;
         assert_eq!(finder.visible().len(), 3);
         assert_eq!(finder.results.len(), 3);
 
@@ -1353,6 +1382,28 @@ mod tests {
         only_re.configure_re(&ReSettings::default());
         assert!(only_re.pending_scan && only_re.visible().is_empty());
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_format_menu_lists_what_the_folder_holds() {
+        let root = std::env::temp_dir().join(format!("uemodel_formats_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for file in ["a.OBJ", "b.fbx", "c.ucas", "c.utoc", "not_a_mesh.uasset"] {
+            fs::write(root.join(file), b"x").unwrap();
+        }
+        let mut finder = Finder::default();
+        scan_and_wait(&mut finder, &root);
+        let labels: Vec<&str> = finder.format_options().into_iter().map(Format::label).collect();
+        assert_eq!(labels, [".obj", ".fbx", ".ucas", "All"]);
+        // There is no .uemodel here, so the default gives way to everything.
+        assert!(finder.format == Format::All);
+        assert_eq!(finder.visible().len(), 3);
+        // A choice the folder does have is kept.
+        finder.format = Format::Obj;
+        scan_and_wait(&mut finder, &root);
+        assert!(finder.format == Format::Obj);
+        assert_eq!(finder.visible().len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

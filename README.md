@@ -12,7 +12,7 @@ I made this tool after extracting so many meshes that finding the right one beca
 
 ### Files tab
 
-Choose a folder to scan it and its subfolders for `.uemodel`, `.psk` and `.pskx` files. The **Format** menu lets you choose which file types appear in the list.
+Choose a folder to scan it and its subfolders for `.uemodel`, `.psk`, `.pskx`, `.uasset`, `.obj`, `.fbx` and `.ucas` files. Only `.uasset` files that hold a cooked skeletal or static mesh are listed. The **Format** menu offers the file types found in the folder, plus **All**. A `.ucas` container is one entry; open it to pick a model.
 
 Search by name or path, filter by favorites or tags, and sort by name, path, date modified or date created. With **Preview** enabled, click a file to see the model beside the list. **Double-click a file to open it in the 3D Viewer.**
 
@@ -65,6 +65,7 @@ Or download the prebuilt Windows executable from [Releases](https://github.com/A
 | Format | What the viewer reads | Blender import |
 |---|---|---|
 | UEFormat `.uemodel` | Versions 4–10, plain, GZIP or Zstd | UEFormat |
+| Cooked Unreal 5 `.uasset` | Unencrypted skeletal and static meshes saved on their own | PSK/PSA via converted `.pskx` |
 | ActorX `.psk`, `.pskx` | Meshes and skeletons | PSK/PSA |
 | Unreal IoStore `.ucas` + `.utoc` | Supported unencrypted skeletal meshes, materials and textures | PSK/PSA via converted `.pskx` |
 | RE Engine `.mesh.<number>` | Meshes with matching `.mdf2` materials and `.tex` textures | PSK/PSA via converted `.pskx` |
