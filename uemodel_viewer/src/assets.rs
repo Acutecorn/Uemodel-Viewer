@@ -357,7 +357,10 @@ pub fn channels_for(parameter: &str, name: &str) -> Channels {
     let (parameter, name) = (parameter.to_lowercase(), name.to_lowercase());
     let is = |kind: &str| name.ends_with(&format!("_{kind}")) || (!name.ends_with("_p") && parameter.split([' ', '_']).any(|w| w == kind));
     let layout = |occlusion, roughness, metallic| Channels { occlusion, roughness, metallic };
-    if is("orm") || ["arm", "mixarm"].contains(&parameter.as_str()) {
+    if parameter == "mixarm" {
+        // Skin's "MixARM" is mid grey in blue, so that channel is not metallic.
+        layout(Some(0), Some(1), None)
+    } else if is("orm") || parameter == "arm" {
         layout(Some(0), Some(1), Some(2))
     } else if is("mro") || is("mra") {
         layout(Some(2), Some(1), Some(0))
@@ -459,7 +462,7 @@ mod tests {
         assert_eq!(color, Some(dir.join("T_Body_D.tga")));
         assert_eq!(normal, Some(dir.join("T_Body_N.tga")));
         assert_eq!(packed, Some(dir.join("T_Body_M.tga")));
-        assert_eq!(channels, Channels { occlusion: Some(0), roughness: Some(1), metallic: Some(2) });
+        assert_eq!(channels, Channels { occlusion: Some(0), roughness: Some(1), metallic: None });
         assert_eq!(guess_maps("M_Other", &found["m_other"].textures).0, Some(dir.join("T_Body_D.tga")));
         fs::remove_dir_all(root).unwrap();
     }
