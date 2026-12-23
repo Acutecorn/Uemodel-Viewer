@@ -1,6 +1,7 @@
-//! Finds the material JSON files and textures that belong to a model.
+//! Finds the material files (FModel `.json`, or UE Viewer `.props.txt` and
+//! `.mat`) and textures that belong to a model.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs,
@@ -8,6 +9,8 @@ use std::{
 };
 
 pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "tga", "bmp", "webp"];
+/// In order of preference: `.mat` only lists UE Viewer's guesses.
+const MATERIAL_EXTENSIONS: [&str; 3] = ["json", "props.txt", "mat"];
 
 #[derive(Clone)]
 pub struct TextureRef {
@@ -36,7 +39,7 @@ fn discover_material_dirs(model: &Path) -> Vec<PathBuf> {
     let Some(model_dir) = model.parent() else { return out };
     for dir in model_dir.ancestors() {
         let relative = model_dir.strip_prefix(dir).unwrap_or(Path::new(""));
-        for folder in ["Material", "Materials"] {
+        for folder in ["Material", "Materials", "Mat"] {
             let base = dir.join(folder);
             if base.is_dir() {
                 let candidate = base.join(relative);
@@ -68,19 +71,23 @@ fn index_textures(material_dir: &Path, model_dir: &Path) -> HashMap<String, Path
     let bases = [Some(material_dir), material_dir.parent(), material_dir.parent().and_then(Path::parent), Some(model_dir)];
     for base in bases.into_iter().flatten() {
         for folder in ["Texture", "Textures"] {
-            let Ok(entries) = fs::read_dir(base.join(folder)) else { continue };
-            for path in entries.flatten().map(|e| e.path()) {
-                let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
-                if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-                    continue;
-                }
-                if let Some(stem) = path.file_stem().and_then(|x| x.to_str()) {
-                    index.entry(stem.to_lowercase()).or_insert_with(|| path.clone());
-                }
-            }
+            index_folder(&base.join(folder), &mut index);
         }
     }
     index
+}
+
+fn index_folder(dir: &Path, index: &mut HashMap<String, PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for path in entries.flatten().map(|e| e.path()) {
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|x| x.to_str()) {
+            index.entry(stem.to_lowercase()).or_insert_with(|| path.clone());
+        }
+    }
 }
 
 /// Where an Unreal path such as `/Game/A/B/Name.Name` was exported to, if
@@ -98,13 +105,55 @@ fn find_by_game_path(model_dir: &Path, game_path: &str, extensions: &[&str]) -> 
     })
 }
 
+/// A material file's root object. UE Viewer's text files are converted to the
+/// layout of an FModel property dump.
+fn read_root(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    let raw = raw.trim_start_matches('\u{feff}');
+    let file = path.file_name()?.to_str()?;
+    if let Some(name) = file.strip_suffix(".props.txt") {
+        Some(read_props(name, raw))
+    } else if let Some(name) = file.strip_suffix(".mat") {
+        // `Diffuse=T_Name`, one texture per line.
+        let lines = raw.lines().filter_map(|l| l.trim().split_once('='));
+        let textures = lines.map(|(parameter, texture)| texture_value(parameter, texture)).collect();
+        Some(dump(name, textures, None))
+    } else {
+        let v: Value = serde_json::from_str(raw).ok()?;
+        root_object(&v).cloned()
+    }
+}
+
+fn read_props(name: &str, raw: &str) -> Value {
+    let (mut textures, mut parameter, mut parent) = (Vec::new(), "Texture", None);
+    // The path in `Texture2D'/Game/Dir/T_Name.T_Name'`.
+    let quoted = |v: &str| v.split('\'').nth(1).map(str::to_owned);
+    for line in raw.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("ParameterInfo = { Name=") {
+            parameter = rest.trim_end_matches('}').trim();
+        } else if let Some(value) = line.strip_prefix("ParameterValue = Texture2D") {
+            textures.extend(quoted(value).map(|path| texture_value(parameter, &path)));
+        } else if let Some(value) = line.strip_prefix("Parent = ") {
+            parent = quoted(value);
+        }
+    }
+    dump(name, textures, parent)
+}
+
+fn texture_value(parameter: &str, path: &str) -> Value {
+    json!({"ParameterInfo": {"Name": parameter}, "ParameterValue": {"ObjectPath": path}})
+}
+
+fn dump(name: &str, textures: Vec<Value>, parent: Option<String>) -> Value {
+    let parent = parent.map(|path| json!({"ObjectPath": path}));
+    json!({"Name": name, "Properties": {"TextureParameterValues": textures, "Parent": parent}})
+}
+
 /// A material JSON, if it belongs to one of the `wanted` materials. FModel
 /// property dumps carry a `Name`; the simpler `Textures`/`Parameters` layout
 /// does not, so there the file name is the material name.
 fn read_json(path: &Path, wanted: &[(&str, &str)]) -> Option<(String, Value)> {
-    let raw = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    let root = root_object(&v)?;
+    let root = &read_root(path)?;
     let name = match root.get("Name").and_then(Value::as_str) {
         Some(name) => name,
         None if root.get("Textures").is_some_and(Value::is_object) => path.file_stem()?.to_str()?,
@@ -143,16 +192,14 @@ fn texture_entries(root: &Value) -> Vec<(&str, &str, &str)> {
     entries
 }
 
-/// The JSON of the material this one is an instance of, if it was exported.
+/// The file of the material this one is an instance of, if it was exported.
 fn parent_json(child: &Path, root: &Value, model_dir: &Path) -> Option<(PathBuf, Value)> {
     let game_path = root.pointer("/Properties/Parent/ObjectPath")?.as_str()?;
-    let path = find_by_game_path(model_dir, game_path, &["json"]).or_else(|| {
+    let path = find_by_game_path(model_dir, game_path, &MATERIAL_EXTENSIONS).or_else(|| {
         let name = game_path.rsplit('/').next()?.split('.').next()?;
-        Some(child.with_file_name(format!("{name}.json"))).filter(|p| p.is_file())
+        MATERIAL_EXTENSIONS.iter().map(|ext| child.with_file_name(format!("{name}.{ext}"))).find(|p| p.is_file())
     })?;
-    let raw = fs::read_to_string(&path).ok()?;
-    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    let root = root_object(&v)?.clone();
+    let root = read_root(&path)?;
     Some((path, root))
 }
 
@@ -163,7 +210,12 @@ fn material(json: PathBuf, root: &Value, model_dir: &Path) -> Material {
     // parents. The depth limit guards against a loop.
     for _ in 0..8 {
         let Some((path, root)) = current else { break };
-        let on_disk = index_textures(path.parent().unwrap_or(model_dir), model_dir);
+        let material_dir = path.parent().unwrap_or(model_dir);
+        let mut on_disk = index_textures(material_dir, model_dir);
+        // UE Viewer exports textures beside the materials, not in `Texture(s)`.
+        if path.extension().is_some_and(|x| !x.eq_ignore_ascii_case("json")) {
+            index_folder(material_dir, &mut on_disk);
+        }
         for (parameter, object_name, object_path) in texture_entries(&root) {
             if !textures.iter().any(|t| t.parameter == parameter) {
                 textures.push(texture_ref(parameter, object_name, object_path, model_dir, &on_disk));
@@ -180,13 +232,13 @@ pub fn find_materials(model: &Path, wanted: &[(&str, &str)]) -> HashMap<String, 
     let model_dir = model.parent().unwrap_or(Path::new(""));
     // The exact location recorded in the mesh comes first.
     for &(_, game_path) in wanted {
-        let Some(path) = find_by_game_path(model_dir, game_path, &["json"]) else { continue };
+        let Some(path) = find_by_game_path(model_dir, game_path, &MATERIAL_EXTENSIONS) else { continue };
         if let Some((key, root)) = read_json(&path, wanted) {
             out.entry(key).or_insert_with(|| material(path, &root, model_dir));
         }
     }
     // Then the Material(s) folders around the model.
-    // JSON files may sit directly in them or one folder down, one per material.
+    // Material files may sit directly in them or one folder down, one per material.
     // A variant folder named in the model (`Lobby` for `SK_x_Lobby`) wins.
     let mut dirs = discover_material_dirs(model);
     let subdirs: Vec<PathBuf> = dirs.iter().flat_map(|d| subdirectories(d)).collect();
@@ -196,14 +248,18 @@ pub fn find_materials(model: &Path, wanted: &[(&str, &str)]) -> HashMap<String, 
     ordered.append(&mut dirs);
     ordered.extend(others);
     let dirs = ordered;
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for path in entries.flatten().map(|e| e.path()) {
-            if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
-                continue;
-            }
-            if let Some((key, root)) = read_json(&path, wanted) {
-                out.entry(key).or_insert_with(|| material(path, &root, model_dir));
+    // Every folder is searched for one kind of file before the next kind.
+    for extension in MATERIAL_EXTENSIONS {
+        let suffix = format!(".{extension}");
+        for dir in &dirs {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            for path in entries.flatten().map(|e| e.path()) {
+                if !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_lowercase().ends_with(&suffix)) {
+                    continue;
+                }
+                if let Some((key, root)) = read_json(&path, wanted) {
+                    out.entry(key).or_insert_with(|| material(path, &root, model_dir));
+                }
             }
         }
     }
@@ -264,7 +320,8 @@ fn normal_score(parameter: &str, name: &str) -> u32 {
     }
     let by_parameter = ["n", "nm"].contains(&parameter) || ["normal", "nrm"].iter().any(|w| parameter.contains(w));
     if ["_n", "_nm", "_nrm", "_normal"].iter().any(|s| name.ends_with(s)) {
-        2 + u32::from(by_parameter)
+        // The plain "Normal" slot wins over extra ones such as "MuscleNormal".
+        2 + u32::from(by_parameter) + u32::from(parameter == "normal")
     } else {
         u32::from(by_parameter && !PACKED_SUFFIXES.iter().any(|s| name.ends_with(s)))
     }
@@ -279,7 +336,7 @@ fn packed_score(parameter: &str, name: &str) -> u32 {
     } else if parameter.contains("norm") || color_score(parameter, name) > 1 {
         // "normal" contains "orm".
         0
-    } else if ["orm", "mro", "mra", "rma", "pack"].iter().any(|w| parameter.contains(w)) || parameter == "p" || parameter.starts_with("p (") {
+    } else if ["orm", "mro", "mra", "rma", "pack"].iter().any(|w| parameter.contains(w)) || ["arm", "mixarm", "p"].contains(&parameter) || parameter.starts_with("p (") {
         2
     } else {
         u32::from(parameter == "pm_specularmasks")
@@ -300,7 +357,7 @@ pub fn channels_for(parameter: &str, name: &str) -> Channels {
     let (parameter, name) = (parameter.to_lowercase(), name.to_lowercase());
     let is = |kind: &str| name.ends_with(&format!("_{kind}")) || (!name.ends_with("_p") && parameter.split([' ', '_']).any(|w| w == kind));
     let layout = |occlusion, roughness, metallic| Channels { occlusion, roughness, metallic };
-    if is("orm") {
+    if is("orm") || ["arm", "mixarm"].contains(&parameter.as_str()) {
         layout(Some(0), Some(1), Some(2))
     } else if is("mro") || is("mra") {
         layout(Some(2), Some(1), Some(0))
@@ -379,6 +436,33 @@ pub fn is_color_or_normal(t: &TextureRef) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_ue_viewer_materials() {
+        let root = std::env::temp_dir().join(format!("uemodel_props_{}", std::process::id()));
+        let dir = root.join("Game/Body/Mat");
+        fs::create_dir_all(&dir).unwrap();
+        for t in ["T_Body_D", "T_Body_N", "T_Body_M", "T_body_muscle_N"] {
+            fs::write(dir.join(format!("{t}.tga")), b"x").unwrap();
+        }
+        let entry = |p: &str, t: &str| format!("    ParameterInfo = {{ Name={p} }}\n    ParameterValue = Texture2D'/Game/Body/Mat/{t}.{t}'\n");
+        let props = [("MuscleNormal", "T_body_muscle_N"), ("BaseColor", "T_Body_D"), ("MixARM", "T_Body_M"), ("Normal", "T_Body_N")];
+        fs::write(dir.join("M_Body.props.txt"), props.map(|(p, t)| entry(p, t)).concat()).unwrap();
+        // The `.props.txt` wins; a material without one falls back to its `.mat`.
+        fs::write(dir.join("M_Body.mat"), "Normal=T_body_muscle_N\n").unwrap();
+        fs::write(dir.join("M_Other.mat"), "Diffuse=T_Body_D\n").unwrap();
+
+        let found = find_materials(&root.join("Game/Body/SK_Body.pskx"), &[("M_Body", ""), ("M_Other", "")]);
+        let body = &found["m_body"].textures;
+        let (color, normal) = guess_maps("M_Body", body);
+        let (packed, channels) = guess_packed("M_Body", body);
+        assert_eq!(color, Some(dir.join("T_Body_D.tga")));
+        assert_eq!(normal, Some(dir.join("T_Body_N.tga")));
+        assert_eq!(packed, Some(dir.join("T_Body_M.tga")));
+        assert_eq!(channels, Channels { occlusion: Some(0), roughness: Some(1), metallic: Some(2) });
+        assert_eq!(guess_maps("M_Other", &found["m_other"].textures).0, Some(dir.join("T_Body_D.tga")));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn finds_material_and_textures_for_a_model() {

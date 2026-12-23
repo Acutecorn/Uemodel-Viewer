@@ -245,7 +245,7 @@ fn report_materials(path: &Path, slots: &[Slot]) {
             continue;
         }
         let Some(material) = &slot.material else {
-            console::warn(format!("{name}: no material JSON found"));
+            console::warn(format!("{name}: no material file found"));
             continue;
         };
         // Only a missing map that leaves the part without one is worth a warning.
@@ -920,7 +920,7 @@ impl App {
         ui.strong(&slot.name);
         match &slot.material {
             Some(m) => ui.small(m.json.display().to_string()),
-            None => ui.small("No matching material JSON found. You can still pick textures by hand."),
+            None => ui.small("No matching material file found. You can still pick textures by hand."),
         };
         texture_picker(ui, "Color", &mut slot.color_map, slot.material.as_ref());
         texture_picker(ui, "Normal", &mut slot.normal_map, slot.material.as_ref());
