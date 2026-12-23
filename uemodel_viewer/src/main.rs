@@ -25,6 +25,7 @@ mod remesh;
 mod retex;
 mod fbx;
 mod texdec;
+mod titlebar;
 mod ucas;
 mod uemodel;
 mod viewport;
@@ -1158,13 +1159,20 @@ impl eframe::App for App {
                         }
                     });
                 });
-            egui::TopBottomPanel::top("title").frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill).inner_margin(egui::Margin { left: 14, right: 14, top: 10, bottom: 2 })).show(ctx, |ui| {
+            egui::TopBottomPanel::top("title").frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill)).show(ctx, |ui| {
+                let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::hover());
+                titlebar::drag_area(ui, bar);
                 let title = match self.tab {
                     Tab::Files => "Files",
                     Tab::Viewer => "3D Viewer",
                     Tab::Settings => "Settings",
                 };
-                ui.label(egui::RichText::new(title).size(20.0).strong().color(ui.visuals().widgets.hovered.fg_stroke.color));
+                let ink = ui.visuals().widgets.hovered.fg_stroke.color;
+                let title = ui.painter().text(bar.left_center() + egui::vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(20.0), ink);
+                let free = (title.right() + 24.0, bar.right() - titlebar::BUTTONS_WIDTH - 12.0);
+                let color = ui.visuals().widgets.noninteractive.fg_stroke.color;
+                titlebar::name(ui, bar, ctx.screen_rect().center().x, true, free, egui::FontId::proportional(13.0), color);
+                titlebar::buttons(ui, bar, None);
             });
         } else if appearance.game_theme == Some(appearance::GameTheme::Original) {
             egui::TopBottomPanel::top("original_tabs").frame(egui::Frame::NONE).show(ctx, |ui| {
@@ -1175,6 +1183,7 @@ impl eframe::App for App {
                 let size = (width / 34.0).clamp(14.0, 32.0);
                 let font = egui::FontId::new(size, egui::FontFamily::Name("original".into()));
                 let (bar, _) = ui.allocate_exact_size(egui::vec2(width, size + 28.0), egui::Sense::hover());
+                titlebar::drag_area(ui, bar);
                 let p = ui.painter();
                 // Rolled steel rail with a narrow highlight along each lip.
                 for (start, end, shade) in [(0.0, 0.06, 23), (0.06, 0.09, 108), (0.09, 0.18, 39),
@@ -1184,7 +1193,10 @@ impl eframe::App for App {
                     band.max.y = bar.top() + bar.height() * end;
                     p.rect_filled(band, 0.0, egui::Color32::from_rgb(shade, shade, shade - 4));
                 }
-                let span = width.min(size * 35.0);
+                // The tabs stay centered, clear of the window buttons, and leave
+                // the name some room until the window gets narrow.
+                let room = (width - 2.0 * titlebar::BUTTONS_WIDTH).min((width - 380.0).max(460.0));
+                let span = room.min(size * 35.0);
                 for (i, (tab, label)) in tabs.into_iter().enumerate() {
                     let center = bar.center() + egui::vec2((i as f32 - 1.5) * span / 4.0, 0.0);
                     let hit = egui::Rect::from_center_size(center, egui::vec2(span / 4.0, bar.height()));
@@ -1216,9 +1228,15 @@ impl eframe::App for App {
                     }
                     p.galley(origin, text, ink);
                 }
+                let free = (bar.left() + 12.0, bar.center().x - span * 0.5);
+                let face = egui::FontId::new(15.0, egui::FontFamily::Name("original".into()));
+                titlebar::name(ui, bar, free.0, false, free, face, egui::Color32::from_rgb(184, 182, 169));
+                titlebar::buttons(ui, bar, Some(appearance::GameTheme::Original));
             });
         } else {
-            egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            let mut frame = egui::Frame::side_top_panel(&ctx.style());
+            frame.inner_margin = egui::Margin::ZERO;
+            egui::TopBottomPanel::top("tabs").frame(frame).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let stellar = appearance.game_theme == Some(appearance::GameTheme::StellarBlade);
                     if stellar || appearance.game_theme == Some(appearance::GameTheme::Remake) {
@@ -1226,8 +1244,9 @@ impl eframe::App for App {
                         let tabs = [(Some(Tab::Files), "Files"), (Some(Tab::Viewer), viewer.as_str()),
                                     (Some(Tab::Settings), "Settings"), (None, "Console")];
                         let width = ui.available_width();
-                        let span = width.min(620.0);
+                        let span = (width - 2.0 * titlebar::BUTTONS_WIDTH).min(620.0);
                         let (bar, _) = ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::hover());
+                        titlebar::drag_area(ui, bar);
                         let p = ui.painter();
                         if !stellar {
                             p.line_segment([bar.left_top(), bar.right_top()], egui::Stroke::new(1.0, egui::Color32::from_gray(113)));
@@ -1260,14 +1279,28 @@ impl eframe::App for App {
                             };
                             p.text(center, egui::Align2::CENTER_CENTER, label, font, ink);
                         }
+                        let free = (bar.left() + 14.0, bar.center().x - span * 0.5);
+                        let family = if stellar { "stellar" } else { "re4" };
+                        let face = egui::FontId::new(16.0, egui::FontFamily::Name(family.into()));
+                        titlebar::name(ui, bar, free.0, false, free, face, egui::Color32::from_gray(174));
+                        titlebar::buttons(ui, bar, appearance.game_theme);
                         return;
                     }
-                    ui.selectable_value(&mut self.tab, Tab::Files, "Files");
+                    let height = ui.spacing().interact_size.y + 8.0;
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+                    titlebar::drag_area(ui, bar);
+                    let inner = egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(8.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center));
+                    let mut row = ui.new_child(inner);
+                    row.selectable_value(&mut self.tab, Tab::Files, "Files");
                     let viewer = if parts > 1 { format!("3D Viewer ({parts})") } else { "3D Viewer".to_owned() };
-                    ui.selectable_value(&mut self.tab, Tab::Viewer, viewer);
-                    ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
-                    ui.separator();
-                    ui.toggle_value(&mut self.console_open, "Console");
+                    row.selectable_value(&mut self.tab, Tab::Viewer, viewer);
+                    row.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+                    row.separator();
+                    let tabs_end = row.toggle_value(&mut self.console_open, "Console").rect.right();
+                    let free = (tabs_end + 16.0, bar.right() - titlebar::BUTTONS_WIDTH - 12.0);
+                    let color = ui.visuals().widgets.noninteractive.fg_stroke.color;
+                    titlebar::name(ui, bar, bar.center().x, true, free, egui::TextStyle::Body.resolve(ui.style()), color);
+                    titlebar::buttons(ui, bar, None);
                 });
             });
         }
@@ -1346,6 +1379,7 @@ impl eframe::App for App {
         }
 
         self.remember_choices(ctx);
+        titlebar::resize_edges(ctx);
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
@@ -1373,7 +1407,10 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(session.window_size())
-            // Window title bar and taskbar. The .exe icon is set in build.rs.
+            // The app draws its own title bar to match the theme; see titlebar.rs.
+            .with_decorations(false)
+            .with_min_inner_size([720.0, 420.0])
+            // Taskbar. The .exe icon is set in build.rs.
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("bundled icon is a valid PNG")),
         depth_buffer: 24,
         ..Default::default()
