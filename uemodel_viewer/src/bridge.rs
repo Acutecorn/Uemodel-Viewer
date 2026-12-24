@@ -21,7 +21,7 @@ pub struct MaterialMaps {
     pub name: String,
     pub color: Option<PathBuf>,
     pub normal: Option<PathBuf>,
-    /// Packed occlusion/roughness/metallic map and where each one is in it.
+    /// Packed material map and where each one is in it.
     pub packed: Option<PathBuf>,
     pub channels: Channels,
     pub alpha_cutout: bool,
@@ -51,6 +51,9 @@ fn part_value(part: &Part) -> Value {
                 "packed": m.packed.as_deref().map(absolute),
                 "roughness": m.channels.roughness,
                 "metallic": m.channels.metallic,
+                "base_color_mask": m.channels.base_color_mask,
+                "emission": m.channels.emission,
+                "emission_tint": m.channels.emission_tint,
                 "alpha_cutout": m.alpha_cutout,
                 "hidden": m.hidden,
             });
@@ -132,13 +135,17 @@ mod tests {
             stream.write_all(b"{\"ok\": true, \"message\": \"done\"}\n").unwrap();
             serde_json::from_str::<Value>(&line).unwrap()
         });
-        let materials = [MaterialMaps { name: "MI_A".into(), color: Some("a.png".into()), normal: None, packed: None, channels: Channels::default(), alpha_cutout: true, hidden: false }];
+        let materials = [MaterialMaps { name: "MI_A".into(), color: Some("a.png".into()), normal: None, packed: None, channels: Channels { roughness: Some(1), metallic: Some(2), base_color_mask: Some(0), emission: Some(3), emission_tint: Some([0.2, 0.3, 0.4]), ..Channels::default() }, alpha_cutout: true, hidden: false }];
         let parts = [Part { model: "a.uemodel".into(), materials: materials.into() }];
         assert_eq!(exchange(address, &request(&parts, false, None), Duration::from_secs(5)).unwrap(), "done");
         let received = server.join().unwrap();
         assert!(Path::new(received["model"].as_str().unwrap()).is_absolute());
         assert!(received["materials"]["MI_A"]["normal"].is_null());
         assert_eq!(received["materials"]["MI_A"]["alpha_cutout"], true);
+        assert_eq!(received["materials"]["MI_A"]["base_color_mask"], 0);
+        assert_eq!(received["materials"]["MI_A"]["emission"], 3);
+        assert_eq!(received["materials"]["MI_A"]["roughness"], 1);
+        assert_eq!(received["materials"]["MI_A"]["metallic"], 2);
     }
 
     #[test]

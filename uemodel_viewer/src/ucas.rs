@@ -1433,7 +1433,7 @@ impl Container {
                 let leaf = tex_name.rsplit('/').next().unwrap_or(tex_name);
                 // Several packs name the texture file after its channels only.
                 let leaf = if leaf.len() <= 3 { tex_name.replace('/', "_") } else { leaf.to_owned() };
-                refs.push(crate::assets::TextureRef { pixels: Some(pixels), parameter, name: leaf, game_path: format!("/{tex_name}"), path: Some(png) });
+                refs.push(crate::assets::TextureRef { pixels: Some(pixels), character_mask: None, parameter, name: leaf, game_path: format!("/{tex_name}"), path: Some(png) });
             }
             let json = PathBuf::from(format!("{}#{}", self.path.display(), file));
             out.insert(name.to_lowercase(), crate::assets::Material { json, textures: refs });

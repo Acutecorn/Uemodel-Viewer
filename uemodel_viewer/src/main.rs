@@ -155,7 +155,10 @@ impl Part {
             .map(|&(name, _)| {
                 let material = found.remove(&name.to_lowercase());
                 let (color_map, normal_map) = material.as_ref().map(|m| assets::guess_maps(name, &m.textures)).unwrap_or_default();
-                let (packed_map, channels) = material.as_ref().map(|m| assets::guess_packed(name, &m.textures)).unwrap_or_default();
+                let (packed_map, mut channels) = material.as_ref().map(|m| assets::guess_packed(name, &m.textures)).unwrap_or_default();
+                if let Some(resolved) = material.as_ref().zip(packed_map.as_deref()).and_then(|(m, p)| m.channels_for_path(p)).filter(|c| c.emission.is_some()) {
+                    channels = resolved;
+                }
                 let visible = !assets::is_effect_layer(name, material.as_ref());
                 Slot { name: name.to_owned(), material, visible, alpha_cutout: false, color_map, normal_map, packed_map, channels }
             })
@@ -776,7 +779,7 @@ impl App {
             let o = &mut self.options;
             ui.checkbox(&mut o.wireframe, "Wireframe");
             ui.checkbox(&mut o.normal_maps, "Normal maps");
-            ui.checkbox(&mut o.packed_maps, "ORM maps");
+            ui.checkbox(&mut o.packed_maps, "Packed maps");
             ui.checkbox(&mut o.cull_backfaces, "Cull backfaces");
             ui.checkbox(&mut o.grid, "Grid");
             ui.checkbox(&mut o.skeleton, "Skeleton");
@@ -925,11 +928,13 @@ impl App {
         texture_picker(ui, "Color", &mut slot.color_map, slot.material.as_ref());
         texture_picker(ui, "Normal", &mut slot.normal_map, slot.material.as_ref());
         let before = slot.packed_map.clone();
-        texture_picker(ui, "ORM / P", &mut slot.packed_map, slot.material.as_ref());
+        texture_picker(ui, "Packed map", &mut slot.packed_map, slot.material.as_ref());
         if slot.packed_map != before {
             // Start from the usual layout for the newly picked name.
             let name = slot.packed_map.as_deref().and_then(Path::file_stem).unwrap_or_default().to_string_lossy();
-            slot.channels = assets::channels_for("", &name);
+            slot.channels = slot.material.as_ref().zip(slot.packed_map.as_deref())
+                .and_then(|(m, p)| m.channels_for_path(p))
+                .unwrap_or_else(|| assets::channels_for("", &name));
         }
         if slot.packed_map.is_some() {
             ui.horizontal_wrapped(|ui| {
@@ -937,6 +942,10 @@ impl App {
                 ui.horizontal(|ui| channel_picker(ui, "Roughness", &mut slot.channels.roughness));
                 ui.horizontal(|ui| channel_picker(ui, "Metallic", &mut slot.channels.metallic));
                 ui.horizontal(|ui| channel_picker(ui, "Scattering", &mut slot.channels.scatter));
+                if slot.channels.base_color_mask.is_some() || slot.channels.emission.is_some() {
+                    ui.horizontal(|ui| channel_picker(ui, "Base bypass", &mut slot.channels.base_color_mask));
+                    ui.horizontal(|ui| channel_picker(ui, "Emission", &mut slot.channels.emission));
+                }
             });
         }
         ui.checkbox(&mut slot.alpha_cutout, "Alpha cutout").on_hover_text("Hide pixels where the color texture is transparent");
@@ -1565,7 +1574,7 @@ fn material_panel_tracks_the_divider_after_release() {
             let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                 let card = theme::frame(ctx, egui::Frame::side_top_panel(&ctx.style()));
                 material_panel(ctx, card, |ui| {
-                    texture_picker(ui, "ORM / P", &mut texture, None);
+                    texture_picker(ui, "Packed map", &mut texture, None);
                     ui.set_min_width(350.0); // Simulate a wide expanded control.
                 });
                 width = ctx.available_rect().left();

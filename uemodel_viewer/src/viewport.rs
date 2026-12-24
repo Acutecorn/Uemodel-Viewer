@@ -224,6 +224,8 @@ uniform sampler2D u_normal_map;
 uniform sampler2D u_packed_map;
 uniform bool u_has_packed_map;
 uniform ivec3 u_channels;      // occlusion, roughness, metallic; -1 is none
+uniform int u_emission;
+uniform vec3 u_emission_tint;
 uniform int u_scatter;         // channel of the subsurface mask; -1 is none
 uniform bool u_has_color_map;
 uniform bool u_has_normal_map;
@@ -277,13 +279,14 @@ void main() {
     vec3 n = normalize(v_normal);
     if (!gl_FrontFacing) n = -n;
 
-    float ao = 1.0, rough = 1.0, metal = 0.0, scatter = 0.0;
+    float ao = 1.0, rough = 1.0, metal = 0.0, scatter = 0.0, emission = 0.0;
     if (u_has_packed_map) {
         vec4 orm = texture(u_packed_map, v_uv);
         if (u_channels.x >= 0) ao = orm[u_channels.x];
         if (u_channels.y >= 0) rough = orm[u_channels.y];
         if (u_channels.z >= 0) metal = orm[u_channels.z];
         if (u_scatter >= 0) scatter = orm[u_scatter];
+        if (u_emission >= 0) emission = orm[u_emission];
     }
 
     vec3 base = u_tint;
@@ -318,7 +321,7 @@ void main() {
         // shadow edge and picks up a red tint.
         float wrap = max((dot(n, key) + 0.5) / 1.5, 0.0) - diffuse;
         vec3 glow = base * vec3(0.7, 0.18, 0.1) * wrap * scatter * ao;
-        o_color = vec4(shade_packed(base, n, view, key, ambient, ao, rough, metal) + glow, 1.0);
+        o_color = vec4(shade_packed(base, n, view, key, ambient, ao, rough, metal) + glow + base * u_emission_tint * emission, 1.0);
         return;
     }
     o_color = vec4(base * (ambient + 0.7 * diffuse) + spec, 1.0);
@@ -455,6 +458,8 @@ impl Renderer {
             let has_packed = at("u_has_packed_map");
             let channels = at("u_channels");
             let scatter = at("u_scatter");
+            let emission = at("u_emission");
+            let emission_tint = at("u_emission_tint");
             let mode = at("u_mode");
             let tint = at("u_tint");
             let has_color = at("u_has_color_map");
@@ -482,6 +487,9 @@ impl Renderer {
                 let index = |c: Option<u8>| c.map_or(-1, i32::from);
                 gl.uniform_3_i32(channels.as_ref(), index(s.channels.occlusion), index(s.channels.roughness), index(s.channels.metallic));
                 gl.uniform_1_i32(scatter.as_ref(), index(s.channels.scatter));
+                gl.uniform_1_i32(emission.as_ref(), index(s.channels.emission));
+                let [r, g, b] = s.channels.emission_tint.unwrap_or([0.0; 3]);
+                gl.uniform_3_f32(emission_tint.as_ref(), r, g, b);
                 gl.uniform_1_i32(has_packed.as_ref(), packed.is_some() as i32);
                 gl.active_texture(glow::TEXTURE2);
                 gl.bind_texture(glow::TEXTURE_2D, *packed);

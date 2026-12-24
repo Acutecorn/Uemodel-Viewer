@@ -10,7 +10,7 @@ file and enable it. Listens on this computer only (127.0.0.1).
 bl_info = {
     "name": "UEModel Viewer Bridge",
     "author": "UEModel Previewer",
-    "version": (1, 7, 1),
+    "version": (1, 7, 2),
     "blender": (4, 2, 0),
     "location": "Runs in the background",
     "description": "Import models sent from UEModel Previewer",
@@ -117,10 +117,12 @@ def _set_up_material(material, maps: dict) -> bool:
         new.location = (shader.location.x + x, shader.location.y + y)
         return new
 
+    base_output = None
     if color is not None:
         texture = node("ShaderNodeTexImage", -420, 0)
         texture.image = color
-        links.new(texture.outputs["Color"], shader.inputs["Base Color"])
+        base_output = texture.outputs["Color"]
+        links.new(base_output, shader.inputs["Base Color"])
         if maps.get("alpha_cutout"):
             links.new(texture.outputs["Alpha"], shader.inputs["Alpha"])
         else:
@@ -159,6 +161,42 @@ def _set_up_material(material, maps: dict) -> bool:
         for key, socket_name in (("roughness", "Roughness"), ("metallic", "Metallic")):
             if maps.get(key) in (0, 1, 2, 3):
                 links.new(outputs[maps[key]], shader.inputs[socket_name])
+
+        # R2Client character masks are not ORM: red bypasses material color
+        # modifications. Preserve the red signal in an editable neutral mix.
+        emission_base = base_output
+        bypass = maps.get("base_color_mask")
+        if bypass in (0, 1, 2, 3):
+            split.label = "Character mask: R bypass / G roughness / B metallic"
+            if base_output is not None:
+                modify = node("ShaderNodeMixRGB", -650, 260)
+                modify.label = "Base color modification (neutral by default)"
+                modify.blend_type = "MULTIPLY"
+                modify.inputs[0].default_value = 1.0
+                modify.inputs[2].default_value = (1, 1, 1, 1)
+                links.new(base_output, modify.inputs[1])
+                mix = node("ShaderNodeMixRGB", -240, 260)
+                mix.label = "Base color bypass mask"
+                links.new(outputs[bypass], mix.inputs[0])
+                emission_base = modify.outputs[0]
+                links.new(modify.outputs[0], mix.inputs[1])
+                links.new(base_output, mix.inputs[2])
+                links.new(mix.outputs[0], shader.inputs["Base Color"])
+
+        # The compiled material multiplies base color by EmissiveTint.rgb,
+        # EmissiveIntensity and the mask alpha. Never turn alpha into opacity.
+        emission = maps.get("emission")
+        if emission in (0, 1, 2, 3):
+            tint = maps.get("emission_tint")
+            multiply = node("ShaderNodeVectorMath", -240, -650)
+            multiply.operation = "MULTIPLY"
+            multiply.label = "Emissive tint × intensity"
+            multiply.inputs[0].default_value = (1, 1, 1)
+            if emission_base is not None:
+                links.new(emission_base, multiply.inputs[0])
+            multiply.inputs[1].default_value = tint if tint is not None else (0, 0, 0)
+            links.new(multiply.outputs["Vector"], shader.inputs["Emission Color"])
+            links.new(outputs[emission], shader.inputs["Emission Strength"])
     return True
 
 

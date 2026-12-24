@@ -468,7 +468,7 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
                 c[3] = 255;
             }
             let pixels = crate::cache::register(&mut p, t.width, t.height, opaque);
-            refs.push(TextureRef { pixels: Some(pixels), parameter: "BaseColor".into(), name: l, game_path: albedo.clone().unwrap_or_default(), path: Some(p) });
+            refs.push(TextureRef { pixels: Some(pixels), character_mask: None, parameter: "BaseColor".into(), name: l, game_path: albedo.clone().unwrap_or_default(), path: Some(p) });
         }
         if let (Some(t), Some(l)) = (&nrmr, leaf(&normal)) {
             let px = &t.rgba;
@@ -491,7 +491,7 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
                 n.extend_from_slice(&table[c[x] as usize * 256 + c[y] as usize]);
             }
             let pixels = crate::cache::register(&mut p, t.width, t.height, n);
-            refs.push(TextureRef { pixels: Some(pixels), parameter: "Normal".into(), name: l.clone(), game_path: normal.clone().unwrap_or_default(), path: Some(p) });
+            refs.push(TextureRef { pixels: Some(pixels), character_mask: None, parameter: "Normal".into(), name: l.clone(), game_path: normal.clone().unwrap_or_default(), path: Some(p) });
             // Packed: R occlusion, G roughness, B metal.
             let (ow, oh) = (t.width, t.height);
             let occ = ao.as_ref().map(|t| resize(t, ow, oh));
@@ -512,7 +512,7 @@ pub fn materials(mesh: &Path, wanted: &[(&str, &str)], cache: &Path, log: &dyn F
             }
             let mut p = path_of("orm", &l);
             let pixels = crate::cache::register(&mut p, ow, oh, orm);
-            refs.push(TextureRef { pixels: Some(pixels), parameter: "ORM".into(), name: format!("{l}_orm"), game_path: String::new(), path: Some(p) });
+            refs.push(TextureRef { pixels: Some(pixels), character_mask: None, parameter: "ORM".into(), name: format!("{l}_orm"), game_path: String::new(), path: Some(p) });
         }
         let material = Material { json: mdf_path.clone(), textures: refs };
         shared.insert(key, material.clone());
