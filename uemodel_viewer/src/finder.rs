@@ -149,6 +149,8 @@ enum Action {
     CopyPath(Vec<PathBuf>),
     ToggleFavorite(usize),
     Delete(Vec<PathBuf>),
+    /// The folders these models are in, with everything inside.
+    DeleteFolders(Vec<PathBuf>),
 }
 
 pub struct Finder {
@@ -665,13 +667,7 @@ impl Finder {
         if paths.iter().any(|p| Format::of(p) == Some(Format::Ucas)) {
             question.push_str("\n\nA .ucas container holds many models. All of them will be removed.");
         }
-        let answer = rfd::MessageDialog::new()
-            .set_title(format!("Move to {BIN}"))
-            .set_description(question)
-            .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if answer != rfd::MessageDialogResult::Yes {
+        if !confirmed(question) {
             return;
         }
         let mut failed = 0;
@@ -687,6 +683,55 @@ impl Finder {
         } else {
             format!("{failed} file(s) could not be moved to the {BIN}. See the console.")
         };
+    }
+
+    /// Ask first, then move each model's folder to the recycle bin, textures
+    /// and all.
+    fn delete_folders(&mut self, paths: &[PathBuf]) {
+        let folders = folders_of(paths);
+        // Losing the whole library to one menu click is never what is meant.
+        if let Some(folder) = folders.iter().find(|f| self.is_protected(f)) {
+            self.status = format!("{} is or holds a folder being scanned, so it was not removed.", folder.display());
+            console::warn(self.status.clone());
+            return;
+        }
+        let inside = |path: &Path| folders.iter().any(|f| path.starts_with(f));
+        let models: Vec<PathBuf> = self.results.iter().map(|f| f.path.clone()).filter(|p| inside(p)).collect();
+        let files: usize = folders.iter().map(|f| WalkDir::new(f).into_iter().flatten().filter(|e| !e.file_type().is_dir()).count()).sum();
+        let listed: Vec<String> = folders.iter().take(8).map(|f| f.display().to_string()).collect();
+        let more = if folders.len() > listed.len() { "\n…" } else { "" };
+        let question = format!(
+            "Move {} folder(s) to the {BIN}?\n\n{}{more}\n\nEverything inside goes, subfolders included: {files} file(s), {} of them models in the list.",
+            folders.len(),
+            listed.join("\n"),
+            models.len(),
+        );
+        if !confirmed(question) {
+            return;
+        }
+        let mut failed = 0;
+        for folder in &folders {
+            if let Err(e) = trash::delete(folder) {
+                failed += 1;
+                console::error(format!("Could not move {} to the {BIN}: {e}", folder.display()));
+            }
+        }
+        self.drop_missing(&models);
+        if let Some(root) = &self.root {
+            self.folders = subfolders(root);
+        }
+        self.status = if failed == 0 {
+            format!("Moved {} folder(s) to the {BIN}.", folders.len())
+        } else {
+            format!("{failed} folder(s) could not be moved to the {BIN}. See the console.")
+        };
+    }
+
+    /// Whether removing `folder` would take a scanned folder or a whole drive.
+    fn is_protected(&self, folder: &Path) -> bool {
+        let absolute = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let folder = absolute(folder);
+        folder.parent().is_none() || self.root.iter().chain(&self.re.folders).any(|root| absolute(root).starts_with(&folder))
     }
 
     /// Remove the rows of those `paths` that are no longer on disk.
@@ -1138,6 +1183,7 @@ impl Finder {
                             choose(ui, "Copy path", Action::CopyPath(targets.clone()));
                             ui.separator();
                             choose(ui, &format!("Move to {BIN}"), Action::Delete(targets.clone()));
+                            choose(ui, &format!("Move folder to {BIN}"), Action::DeleteFolders(targets.clone()));
                         });
                         if std::mem::take(&mut clicked) {
                             let modifiers = response.ctx.input(|i| i.modifiers);
@@ -1188,6 +1234,7 @@ impl Finder {
                 }
             }
             Action::Delete(paths) => self.delete(&paths),
+            Action::DeleteFolders(paths) => self.delete_folders(&paths),
             Action::CopyPath(paths) => {
                 let lines: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 ctx.copy_text(lines.join("\n"));
@@ -1236,6 +1283,22 @@ fn matches_words(words: &[&str], path: &str, tags: &[String]) -> bool {
 
 /// What the system calls the place deleted files go.
 const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+
+fn confirmed(question: String) -> bool {
+    let answer = rfd::MessageDialog::new()
+        .set_title(format!("Move to {BIN}"))
+        .set_description(question)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
+}
+
+/// The folders holding `paths`, without those already inside another one.
+fn folders_of(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let all: BTreeSet<&Path> = paths.iter().filter_map(|p| p.parent()).collect();
+    all.iter().filter(|f| !f.ancestors().skip(1).any(|a| all.contains(a))).map(|f| f.to_path_buf()).collect()
+}
 
 /// The model and the files beside it that are only part of it.
 fn with_companions(path: &Path) -> Vec<PathBuf> {
@@ -1304,6 +1367,20 @@ mod tests {
         finder.drop_missing(&[root.join("a.pskx"), root.join("b.pskx")]);
         let listed: Vec<&str> = finder.visible().iter().map(|&i| finder.results[i].name.as_str()).collect();
         assert_eq!(listed, ["b.pskx"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folders_being_scanned_are_never_removed() {
+        let root = std::env::temp_dir().join(format!("uemodel_folders_{}", std::process::id()));
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        let paths = [root.join("a/x.pskx"), root.join("a/b/y.pskx"), root.join("a/z.pskx")];
+        assert_eq!(folders_of(&paths), [root.join("a")]);
+
+        let finder = Finder { root: Some(root.join("a")), ..Default::default() };
+        assert!(finder.is_protected(&root.join("a")));
+        assert!(finder.is_protected(&root));
+        assert!(!finder.is_protected(&root.join("a/b")));
         fs::remove_dir_all(root).unwrap();
     }
 
