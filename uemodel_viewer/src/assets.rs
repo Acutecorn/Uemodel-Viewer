@@ -14,14 +14,18 @@ const MATERIAL_EXTENSIONS: [&str; 3] = ["json", "props.txt", "mat"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum R2Mask {
+    /// Red controls a base-color modification blend.
     Body,
-    Weapon,
+    /// NPC and weapon masters: red unused, alpha emission.
+    RgbEmission,
+    /// Conservative game-scoped fallback: only verified common PBR channels.
+    Surface,
 }
 
 #[derive(Clone)]
 pub struct TextureRef {
     pub pixels: Option<std::sync::Arc<image::RgbaImage>>,
-    /// Material ancestry explicitly identifies the verified R2Client master.
+    /// R2Client material family, or the game-scoped surface fallback.
     pub character_mask: Option<R2Mask>,
     pub parameter: String,
     pub name: String,
@@ -200,9 +204,14 @@ fn texture_entries(root: &Value) -> Vec<(&str, &str, &str)> {
     entries
 }
 
+fn parent_path(root: &Value) -> Option<&str> {
+    let parent = root.pointer("/Properties/Parent").or_else(|| root.get("Parent"))?;
+    parent.as_str().or_else(|| parent.get("ObjectPath").and_then(Value::as_str))
+}
+
 /// The file of the material this one is an instance of, if it was exported.
 fn parent_json(child: &Path, root: &Value, model_dir: &Path) -> Option<(PathBuf, Value)> {
-    let game_path = root.pointer("/Properties/Parent/ObjectPath")?.as_str()?;
+    let game_path = parent_path(root)?;
     let path = find_by_game_path(model_dir, game_path, &MATERIAL_EXTENSIONS).or_else(|| {
         let name = game_path.rsplit('/').next()?.split('.').next()?;
         MATERIAL_EXTENSIONS.iter().map(|ext| child.with_file_name(format!("{name}.{ext}"))).find(|p| p.is_file())
@@ -211,20 +220,60 @@ fn parent_json(child: &Path, root: &Value, model_dir: &Path) -> Option<(PathBuf,
     Some((path, root))
 }
 
+fn r2client_path(path: &str) -> bool {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let mut parts = path.split('/').filter(|p| !p.is_empty());
+    while let Some(part) = parts.next() {
+        if part == "r2client" && parts.clone().next() == Some("content") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify shader families rather than individual material/texture names.
+/// The shared G/B mapping was verified for opaque, masked, NPC, weapon and
+/// representative skin masters. Only opt into red/alpha semantics where known.
+fn r2_master_layout(parent: &str, game_is_r2: bool) -> Option<R2Mask> {
+    if !game_is_r2 && !r2client_path(parent) {
+        return None;
+    }
+    let path = parent.replace('\\', "/").to_ascii_lowercase();
+    if !path.contains("/materials/character/") {
+        return None;
+    }
+    let leaf = path.rsplit('/').next()?.split('.').next()?;
+    // These variants were checked against the game's compiled master shaders.
+    if leaf == "m_character_body_opaque" || leaf.starts_with("m_character_body_opaque_")
+        || leaf == "m_character_body_masked" || leaf.starts_with("m_character_body_masked_")
+    {
+        Some(R2Mask::Body)
+    } else if leaf.starts_with("m_character_npc_") || leaf.starts_with("m_character_weapon_") {
+        Some(R2Mask::RgbEmission)
+    } else if leaf.starts_with("m_character_skin") || leaf.starts_with("m_character_body_") || leaf == "m_character_body" {
+        Some(R2Mask::Surface)
+    } else {
+        None
+    }
+}
+
 fn material(json: PathBuf, root: &Value, model_dir: &Path) -> Material {
     let mut textures: Vec<TextureRef> = Vec::new();
     let mut current = Some((json.clone(), root.clone()));
     let mut character_master = None;
+    let mut game_is_r2 = r2client_path(&json.to_string_lossy()) || r2client_path(&model_dir.to_string_lossy());
     // A material instance only lists what it changes; the rest comes from its
     // parents. The depth limit guards against a loop.
     for _ in 0..8 {
         let Some((path, root)) = current else { break };
-        if let Some(parent) = root.pointer("/Properties/Parent/ObjectPath").and_then(Value::as_str) {
-            let parent = parent.to_ascii_lowercase();
-            if parent.contains("r2client/content/materials/character/m_character_body_opaque.") {
-                character_master = Some(R2Mask::Body);
-            } else if parent.contains("r2client/content/materials/character/m_character_weapon_opaque.") {
-                character_master = Some(R2Mask::Weapon);
+        game_is_r2 |= root.get("Package").and_then(Value::as_str).is_some_and(r2client_path);
+        game_is_r2 |= r2client_path(&path.to_string_lossy());
+        let entries = texture_entries(&root);
+        game_is_r2 |= entries.iter().any(|(_, _, object_path)| r2client_path(object_path));
+        if let Some(parent) = parent_path(&root) {
+            game_is_r2 |= r2client_path(parent);
+            if character_master.is_none() {
+                character_master = r2_master_layout(parent, game_is_r2);
             }
         }
         let material_dir = path.parent().unwrap_or(model_dir);
@@ -233,17 +282,19 @@ fn material(json: PathBuf, root: &Value, model_dir: &Path) -> Material {
         if path.extension().is_some_and(|x| !x.eq_ignore_ascii_case("json")) {
             index_folder(material_dir, &mut on_disk);
         }
-        for (parameter, object_name, object_path) in texture_entries(&root) {
-            if !textures.iter().any(|t| t.parameter == parameter) {
+        for (parameter, object_name, object_path) in entries {
+            if !textures.iter().any(|t| t.parameter.eq_ignore_ascii_case(parameter)) {
                 textures.push(texture_ref(parameter, object_name, object_path, model_dir, &on_disk));
             }
         }
         current = parent_json(&path, &root, model_dir);
     }
     // The referenced parent path is sufficient even when its file was not exported.
-    if character_master.is_some() {
+    // Older/simple FModel dumps may omit the parent, but still identify the game.
+    if game_is_r2 {
+        let layout = character_master.unwrap_or(R2Mask::Surface);
         for t in &mut textures {
-            t.character_mask = character_master;
+            t.character_mask = Some(layout);
         }
     }
     Material { json, textures }
@@ -425,24 +476,32 @@ pub fn guess_maps(material: &str, textures: &[TextureRef]) -> (Option<PathBuf>, 
     (path(color_score), path(normal_score))
 }
 
-/// The verified R2Client master uses this exact parameter.
+/// Prefer the explicit Mask parameter. Old FModel dumps may also list the
+/// asset by its filename: permit that only for R2Client and an exact _m suffix.
 fn character_mask_layout(t: &TextureRef) -> Option<R2Mask> {
-    if !t.parameter.eq_ignore_ascii_case("Mask") || !t.name.to_ascii_lowercase().ends_with("_m") {
-        return None;
-    }
-    // Body has a red base-color bypass, weapon does not use red.
-    // Both use G=roughness, B=metallic, A=emission.
     let name = t.name.to_ascii_lowercase();
-    t.character_mask.or_else(|| match name.as_str() {
-        "t_hilde_01_m" | "t_hilde_02_m" | "t_hilde_03_m" | "t_mi_hilde_face_m" => Some(R2Mask::Body),
-        "t_wpn_spear013d00_m" => Some(R2Mask::Weapon),
-        _ => None,
-    })
+    let parameter = t.parameter.to_ascii_lowercase();
+    let layout = t.character_mask.or_else(|| {
+        r2client_path(&t.game_path).then_some(R2Mask::Surface)
+    })?;
+    if parameter == "mask" && (name.ends_with("_m") || layout != R2Mask::Surface) {
+        return Some(layout);
+    }
+    if name.ends_with("_m") && (parameter == name || parameter == "texture") {
+        return Some(layout);
+    }
+    None
 }
 
 pub fn channels_for_texture(t: &TextureRef) -> Channels {
     if let Some(layout) = character_mask_layout(t) {
-        Channels { roughness: Some(1), metallic: Some(2), base_color_mask: (layout == R2Mask::Body).then_some(0), emission: Some(3), ..Channels::default() }
+        Channels {
+            roughness: Some(1),
+            metallic: Some(2),
+            base_color_mask: (layout == R2Mask::Body).then_some(0),
+            emission: (layout != R2Mask::Surface).then_some(3),
+            ..Channels::default()
+        }
     } else {
         channels_for(&t.parameter, &t.name)
     }
@@ -465,7 +524,9 @@ fn emission_tint(root: &Value) -> Option<[f32; 3]> {
 impl Material {
     pub fn channels_for_path(&self, path: &Path) -> Option<Channels> {
         let mut matching = self.textures.iter().filter(|t| t.path.as_deref() == Some(path));
-        let t = matching.clone().find(|t| character_mask_layout(t).is_some()).or_else(|| matching.next())?;
+        let t = matching.clone().filter(|t| character_mask_layout(t).is_some())
+            .max_by_key(|t| t.parameter.eq_ignore_ascii_case("Mask"))
+            .or_else(|| matching.next())?;
         let mut channels = channels_for_texture(t);
         if channels.emission.is_some() {
             channels.emission_tint = read_root(&self.json).as_ref().and_then(emission_tint);
@@ -477,7 +538,10 @@ impl Material {
 /// Best guess for the packed map and its channel layout.
 pub fn guess_packed(material: &str, textures: &[TextureRef]) -> (Option<PathBuf>, Channels) {
     // Exact game-specific mask wins over inherited or auxiliary packed textures.
-    if let Some(t) = textures.iter().find(|t| !is_vfx(t) && character_mask_layout(t).is_some() && t.path.is_some()) {
+    if let Some(t) = textures.iter()
+        .filter(|t| !is_vfx(t) && character_mask_layout(t).is_some() && t.path.is_some())
+        .max_by_key(|t| t.parameter.eq_ignore_ascii_case("Mask"))
+    {
         return (t.path.clone(), channels_for_texture(t));
     }
     match best(material, textures, packed_score) {
@@ -708,26 +772,40 @@ mod tests {
     }
 
     #[test]
-    fn r2client_character_masks_are_not_orm() {
-        for name in ["t_hilde_01_m", "t_hilde_02_m", "t_hilde_03_m", "t_mi_hilde_face_m"] {
-            let mut mask = texture("Mask", name);
-            mask.game_path = format!("R2Client/Content/characters/npc/main/hilde/{name}.0");
-            let expected = Channels { roughness: Some(1), metallic: Some(2), base_color_mask: Some(0), emission: Some(3), ..Channels::default() };
+    fn r2client_character_masks_are_game_scoped_not_character_scoped() {
+        let body = Channels { roughness: Some(1), metallic: Some(2), base_color_mask: Some(0), emission: Some(3), ..Channels::default() };
+        let npc = Channels { roughness: Some(1), metallic: Some(2), emission: Some(3), ..Channels::default() };
+        let surface = Channels { roughness: Some(1), metallic: Some(2), ..Channels::default() };
+        for (family, expected) in [
+            ("m_character_body_opaque", body),
+            ("m_character_body_opaque_lod3", body),
+            ("m_character_body_masked", body),
+            ("m_character_npc_opaque", npc),
+            ("m_character_npc_masked", npc),
+            ("m_character_weapon_opaque", npc),
+            ("m_character_skin_opaque_lod3", surface),
+        ] {
+            let parent = format!("R2Client/Content/materials/character/{family}.0");
+            let mut mask = texture("Mask", "t_any_character_m");
+            mask.character_mask = r2_master_layout(&parent, false);
             let maps = [texture("MaskTexture1", "t_white"), texture("EmiFlowMask", "t_other_mask"), mask.clone()];
-            assert_eq!(guess_packed("mi_hilde", &maps), (mask.path.clone(), expected));
+            assert_eq!(guess_packed("mi_any_character", &maps), (mask.path.clone(), expected));
             mask.path = None;
             assert!(is_packed(&mask));
         }
-        let mut unrelated = texture("Mask", "t_other_m");
-        unrelated.game_path = "R2Client/Content/characters/other/t_other_m.0".into();
-        assert!(!is_packed(&unrelated));
-        unrelated.character_mask = Some(R2Mask::Body);
-        assert!(is_packed(&unrelated));
-        assert!(!is_packed(&texture("MaskTexture1", "t_hilde_01_m")));
-        assert!(!is_packed(&texture("EmiFlowMask", "t_hilde_01_m")));
-        let weapon = texture("Mask", "t_wpn_spear013d00_m");
-        assert_eq!(guess_packed("mi_hilde_weapon", &[weapon]), (Some("t_wpn_spear013d00_m".into()),
-            Channels { roughness: Some(1), metallic: Some(2), emission: Some(3), ..Channels::default() }));
+
+        let mut mask = texture("Mask", "t_other_m");
+        assert!(!is_packed(&mask)); // no game identity
+        mask.game_path = "R2Client/Content/characters/other/t_other_m.0".into();
+        assert_eq!(channels_for_texture(&mask), surface); // old dump, no parent
+        mask.parameter = mask.name.clone();
+        assert_eq!(channels_for_texture(&mask), surface); // filename-only dump
+        mask.parameter = "MaskTexture1".into();
+        assert!(!is_packed(&mask));
+        mask.parameter = "EmiFlowMask".into();
+        assert!(!is_packed(&mask));
+        assert_eq!(r2_master_layout("/Game/materials/character/m_character_npc_opaque.0", false), None);
+        assert_eq!(r2_master_layout("/Game/materials/character/m_character_npc_opaque.0", true), Some(R2Mask::RgbEmission));
     }
 
     #[test]
@@ -746,6 +824,32 @@ mod tests {
         assert_eq!(map, Some(dir.join("Textures/t_other_m.png")));
         assert_eq!(channels.base_color_mask, Some(0));
         assert_eq!(channels.emission, Some(3));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r2client_npc_and_old_texture_exports_resolve_without_character_names() {
+        let root = std::env::temp_dir().join(format!("uemodel_r2npc_{}", std::process::id()));
+        let dir = root.join("R2Client/Content/characters/npc/example");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("t_example_m.png"), b"x").unwrap();
+        let mask = "R2Client/Content/characters/npc/example/t_example_m.0";
+        let npc = json!({"Name": "MI_Example", "Properties": {
+            "Parent": {"ObjectPath": "R2Client/Content/materials/character/m_character_npc_opaque.0"},
+            "TextureParameterValues": [{"ParameterInfo": {"Name": "Mask"}, "ParameterValue": {"ObjectPath": mask}}]
+        }});
+        let old = json!({"Textures": {"t_example_m": mask}});
+        fs::write(dir.join("MI_Example.json"), npc.to_string()).unwrap();
+        fs::write(dir.join("MI_Old.json"), old.to_string()).unwrap();
+        let wanted = [("MI_Example", "R2Client/Content/characters/npc/example/MI_Example.0"),
+                      ("MI_Old", "R2Client/Content/characters/npc/example/MI_Old.0")];
+        let found = find_materials(&dir.join("a.uemodel"), &wanted);
+        let (map, channels) = guess_packed("MI_Example", &found["mi_example"].textures);
+        assert_eq!(map, Some(dir.join("t_example_m.png")));
+        assert_eq!(channels, Channels { roughness: Some(1), metallic: Some(2), emission: Some(3), ..Channels::default() });
+        let (map, channels) = guess_packed("MI_Old", &found["mi_old"].textures);
+        assert_eq!(map, Some(dir.join("t_example_m.png")));
+        assert_eq!(channels, Channels { roughness: Some(1), metallic: Some(2), ..Channels::default() });
         fs::remove_dir_all(root).unwrap();
     }
 
