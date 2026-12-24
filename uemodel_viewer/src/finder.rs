@@ -148,6 +148,7 @@ enum Action {
     ShowLocation(PathBuf),
     CopyPath(Vec<PathBuf>),
     ToggleFavorite(usize),
+    Delete(Vec<PathBuf>),
 }
 
 pub struct Finder {
@@ -651,6 +652,58 @@ impl Finder {
         };
     }
 
+    /// Ask first, then move the models to the recycle bin and drop their rows.
+    fn delete(&mut self, paths: &[PathBuf]) {
+        let files: Vec<PathBuf> = paths.iter().flat_map(|p| with_companions(p)).collect();
+        let mut question = match paths {
+            [path] => format!("Move this model to the {BIN}?\n\n{}", path.display()),
+            _ => format!("Move {} models to the {BIN}?", paths.len()),
+        };
+        if files.len() > paths.len() {
+            question.push_str(&format!("\n\n{} file(s) that belong to it go too.", files.len() - paths.len()));
+        }
+        if paths.iter().any(|p| Format::of(p) == Some(Format::Ucas)) {
+            question.push_str("\n\nA .ucas container holds many models. All of them will be removed.");
+        }
+        let answer = rfd::MessageDialog::new()
+            .set_title(format!("Move to {BIN}"))
+            .set_description(question)
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if answer != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        let mut failed = 0;
+        for file in &files {
+            if let Err(e) = trash::delete(file) {
+                failed += 1;
+                console::error(format!("Could not move {} to the {BIN}: {e}", file.display()));
+            }
+        }
+        self.drop_missing(paths);
+        self.status = if failed == 0 {
+            format!("Moved {} file(s) to the {BIN}.", files.len())
+        } else {
+            format!("{failed} file(s) could not be moved to the {BIN}. See the console.")
+        };
+    }
+
+    /// Remove the rows of those `paths` that are no longer on disk.
+    fn drop_missing(&mut self, paths: &[PathBuf]) {
+        self.results.retain(|f| !paths.contains(&f.path) || f.path.exists());
+        // Row numbers have moved, so nothing stays selected.
+        self.selected = None;
+        self.anchor = None;
+        self.picked.clear();
+        self.pending_preview = None;
+        self.found_formats = self.results.iter().filter_map(|f| if f.game.is_some() { Some(Format::ReEngine) } else { Format::of(&f.path) }).collect();
+        if !self.format_options().contains(&self.format) {
+            self.format = Format::All;
+        }
+        self.refresh_sort();
+    }
+
     fn selected_path(&self) -> Option<PathBuf> {
         self.selected.and_then(|i| self.results.get(i)).map(|f| f.path.clone())
     }
@@ -1072,7 +1125,7 @@ impl Finder {
                                 action = Some(Action::ToggleFavorite(index));
                                 ui.close_menu();
                             }
-                            let mut choose = |ui: &mut egui::Ui, label, chosen: Action| {
+                            let mut choose = |ui: &mut egui::Ui, label: &str, chosen: Action| {
                                 if ui.button(label).clicked() {
                                     action = Some(chosen);
                                     ui.close_menu();
@@ -1083,6 +1136,8 @@ impl Finder {
                             choose(ui, "Send to Blender", Action::SendToBlender(targets.clone()));
                             choose(ui, "Open file location", Action::ShowLocation(item.path.clone()));
                             choose(ui, "Copy path", Action::CopyPath(targets.clone()));
+                            ui.separator();
+                            choose(ui, &format!("Move to {BIN}"), Action::Delete(targets.clone()));
                         });
                         if std::mem::take(&mut clicked) {
                             let modifiers = response.ctx.input(|i| i.modifiers);
@@ -1132,6 +1187,7 @@ impl Finder {
                     console::error(self.status.clone());
                 }
             }
+            Action::Delete(paths) => self.delete(&paths),
             Action::CopyPath(paths) => {
                 let lines: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 ctx.copy_text(lines.join("\n"));
@@ -1178,6 +1234,20 @@ fn matches_words(words: &[&str], path: &str, tags: &[String]) -> bool {
     words.iter().all(|word| path.contains(word) || tags.iter().any(|t| t.to_lowercase().contains(word)))
 }
 
+/// What the system calls the place deleted files go.
+const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+
+/// The model and the files beside it that are only part of it.
+fn with_companions(path: &Path) -> Vec<PathBuf> {
+    let extensions: &[&str] = match path.extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref() {
+        Some("uasset") => &["uexp", "ubulk", "uptnl"],
+        Some("ucas") => &["utoc"],
+        _ => &[],
+    };
+    let companions = extensions.iter().map(|e| path.with_extension(e)).filter(|p| p.is_file());
+    std::iter::once(path.to_path_buf()).chain(companions).collect()
+}
+
 /// Open the containing folder, with the file selected on Windows.
 fn show_in_file_manager(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1215,6 +1285,26 @@ mod tests {
             finder.poll(&ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn deleted_models_take_their_companions_and_leave_the_list() {
+        let root = std::env::temp_dir().join(format!("uemodel_delete_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for name in ["a.pskx", "b.pskx", "c.uasset", "c.ubulk", "cc.ubulk"] {
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        assert_eq!(with_companions(&root.join("c.uasset")), [root.join("c.uasset"), root.join("c.ubulk")]);
+        assert_eq!(with_companions(&root.join("a.pskx")), [root.join("a.pskx")]);
+
+        let mut finder = Finder::default();
+        scan_and_wait(&mut finder, &root);
+        fs::remove_file(root.join("a.pskx")).unwrap();
+        // `b` could not be removed, so its row stays.
+        finder.drop_missing(&[root.join("a.pskx"), root.join("b.pskx")]);
+        let listed: Vec<&str> = finder.visible().iter().map(|&i| finder.results[i].name.as_str()).collect();
+        assert_eq!(listed, ["b.pskx"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

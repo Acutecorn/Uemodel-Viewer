@@ -53,7 +53,7 @@ Or download the prebuilt Windows executable from [Releases](https://github.com/A
 
 ## Features
 
-- **Find and organize models.** Filter by format, star a selection with **S**, add tags and filter by favorites or tags. **Export CSV…** saves the list with paths, dates, favorites and tags. The library lives in `%APPDATA%\UEModelPreviewer\library.json` on Windows.
+- **Find and organize models.** Filter by format, star a selection with **S**, add tags and filter by favorites or tags. **Export CSV…** saves the list with paths, dates, favorites and tags. The library lives in `%APPDATA%\UEModelPreviewer\library.json` on Windows. Right-click a model to move it to the Recycle Bin; you are asked to confirm first.
 - **Inspect geometry.** Select a level of detail (LOD), hide individual materials, and switch between textured, solid, normals, UV checker and vertex color views. Toggle wireframe, backface culling, the floor grid and the reference skeleton.
 - **Check materials.** Override color, normal and packed maps by hand. Enable alpha cutout to hide transparent pixels.
 - **Automatic textures.** Materials are read from FModel `.json` files or UE Viewer `.props.txt` and `.mat` files in a `Material`, `Materials` or `Mat` folder near the model. For UE Viewer exports, export the textures as `.tga` or `.png`. Skin using `MixARM` also gets a subtle subsurface glow from the blue channel; change it under **Scattering**.
