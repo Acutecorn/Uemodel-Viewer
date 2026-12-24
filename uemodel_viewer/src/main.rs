@@ -1116,8 +1116,24 @@ fn texture_picker(ui: &mut egui::Ui, label: &str, current: &mut Option<PathBuf>,
     });
 }
 
+/// Do not let transient minimized viewport sizes overwrite egui's remembered
+/// panel and table widths. The native window has a 720 x 420 minimum.
+fn layout_ready(minimized: bool, size: egui::Vec2) -> bool {
+    !minimized && size.x.is_finite() && size.y.is_finite()
+        && size.x >= 720.0 && size.y >= 420.0
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let ready = ctx.input(|i| {
+            layout_ready(i.viewport().minimized.unwrap_or(false), i.screen_rect().size())
+        });
+        if !ready {
+            // Windows can report a tiny surface during minimize/restore.
+            // Wait for a valid frame before touching any layout or camera state.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
             self.open(&dropped);
@@ -1567,4 +1583,18 @@ fn material_panel_tracks_the_divider_after_release() {
                 "target {target}, dragged {dragged}, released {edge}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn minimized_and_transient_viewports_do_not_run_layout() {
+    let normal = egui::vec2(1600.0, 900.0);
+    assert!(layout_ready(false, normal));
+    assert!(!layout_ready(true, normal));
+    for size in [egui::Vec2::ZERO, egui::vec2(160.0, 900.0),
+        egui::vec2(1600.0, 40.0), egui::vec2(f32::NAN, 900.0)] {
+        assert!(!layout_ready(false, size));
+    }
+    assert!(layout_ready(false, normal));
+    assert!(layout_ready(false, egui::vec2(720.0, 420.0)));
 }
